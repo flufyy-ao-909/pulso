@@ -1,6 +1,11 @@
 appId: com.pulso.terminal
 productName: Pulso
 copyright: Copyright © 2026 flufyy-ao-909
+publish:
+  provider: github
+  owner: flufyy-ao-909
+  repo: pulso
+  releaseType: release
 directories:
   output: release
   buildResources: build

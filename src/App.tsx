@@ -7,6 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import TopBar from './components/TopBar';
+import HomeScreen from './components/HomeScreen';
 import ToolRail from './components/ToolRail';
 import ChartPanel from './components/ChartPanel';
 import WatchlistPanel from './components/WatchlistPanel';
@@ -88,6 +89,7 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTab>(initial.rightTab);
   const [dockOpen, setDockOpen] = useState(initial.dockOpen);
   const [dockTab, setDockTab] = useState<DockTabId>(initial.dockTab);
+  const [view, setView] = useState<'home' | 'terminal'>('home');
 
   const [market, setMarket] = useState<MarketData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -626,6 +628,7 @@ export default function App() {
     (next: string) => {
       if (!next) return;
       setSymbol(next);
+      setView('terminal');
       setTool('cursor');
       if (compareSymbol === next) {
         setCompareSymbol(null);
@@ -699,9 +702,18 @@ export default function App() {
     if (!next && tool !== 'cursor') setTool('cursor');
   }, [drawingsVisible, tool]);
 
+  const handleGoHome = useCallback(() => {
+    setView('home');
+    setTool('cursor');
+    setReplay({ active: false, index: 0, playing: false, speed: 1 });
+  }, []);
+
+  const handleOpenTerminal = useCallback(() => setView('terminal'), []);
+
   const handleAskPulse = useCallback(
     (question: string, targetSymbol?: string) => {
       const target = targetSymbol || symbol;
+      setView('terminal');
       setDockOpen(true);
       setDockTab('pulse');
       setPulseRequest({ question, symbol: target, nonce: Date.now() });
@@ -977,9 +989,13 @@ export default function App() {
   return (
     <div className="app-shell">
       <TopBar
+        view={view}
+        onHome={handleGoHome}
+        onTerminal={handleOpenTerminal}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenPulse={() => {
+          setView('terminal');
           handleSelectDockTab('pulse');
         }}
         onSaveLayout={handleSaveLayout}
@@ -991,6 +1007,18 @@ export default function App() {
         aiMode={aiMode}
       />
 
+      {view === 'home' ? (
+        <HomeScreen
+          watchlist={watchlist}
+          activeSymbol={symbol}
+          aiMode={aiMode}
+          quotes={quotes}
+          onOpenSymbol={selectSymbol}
+          onOpenTerminal={handleOpenTerminal}
+          onOpenSearch={() => setSearchOpen(true)}
+          onAskPulse={handleAskPulse}
+        />
+      ) : (
       <div className="workspace">
         <ToolRail
           tool={tool}
@@ -1082,6 +1110,7 @@ export default function App() {
           />
         ) : null}
       </div>
+      )}
 
       <SearchModal
         open={searchOpen}

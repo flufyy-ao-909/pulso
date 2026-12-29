@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  CandlestickChart,
   ChevronDown,
   Download,
   FileJson,
+  Home,
   LayoutGrid,
   PanelRight,
   RotateCcw,
@@ -16,6 +18,9 @@ import { cn } from '../lib/format';
 import { AI_SOURCE_LABELS, type AiSource } from '../types';
 
 interface TopBarProps {
+  view: 'home' | 'terminal';
+  onHome: () => void;
+  onTerminal: () => void;
   onOpenSearch: () => void;
   onOpenSettings: () => void;
   onOpenPulse: () => void;
@@ -29,6 +34,9 @@ interface TopBarProps {
 }
 
 export default function TopBar({
+  view,
+  onHome,
+  onTerminal,
   onOpenSearch,
   onOpenSettings,
   onOpenPulse,
@@ -73,6 +81,29 @@ export default function TopBar({
         <span className="brand-tag">TERMINAL</span>
       </div>
 
+      <nav className="top-nav" aria-label="Vistas principales">
+        <button
+          type="button"
+          className={cn('top-nav-btn', view === 'home' && 'active')}
+          onClick={onHome}
+          title="Ir al inicio"
+          aria-current={view === 'home' ? 'page' : undefined}
+        >
+          <Home size={15} />
+          <span className="top-nav-label">Inicio</span>
+        </button>
+        <button
+          type="button"
+          className={cn('top-nav-btn', view === 'terminal' && 'active')}
+          onClick={onTerminal}
+          title="Abrir el terminal de gráficos"
+          aria-current={view === 'terminal' ? 'page' : undefined}
+        >
+          <CandlestickChart size={15} />
+          <span className="top-nav-label">Terminal</span>
+        </button>
+      </nav>
+
       <button type="button" className="search-trigger" onClick={onOpenSearch}>
         <Search size={16} />
         <span className="search-trigger-text">Buscar símbolo o empresa…</span>
@@ -93,6 +124,8 @@ export default function TopBar({
           />
         </button>
 
+        {view === 'terminal' ? (
+          <>
         <div className="menu-anchor" ref={layoutRef}>
           <button
             type="button"
@@ -181,6 +214,8 @@ export default function TopBar({
         >
           <PanelRight size={17} />
         </button>
+          </>
+        ) : null}
       </div>
     </header>
   );
