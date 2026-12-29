@@ -4616,6 +4616,33 @@ kbd {
   border-left-color: #f59e0b;
 }
 
+.signal-card.opportunity {
+  border-color: rgba(34, 197, 139, 0.5);
+  box-shadow: 0 0 0 1px rgba(34, 197, 139, 0.22), 0 0 22px rgba(34, 197, 139, 0.1);
+}
+
+.signal-card.opportunity.sell {
+  border-color: rgba(242, 84, 91, 0.5);
+  box-shadow: 0 0 0 1px rgba(242, 84, 91, 0.22), 0 0 22px rgba(242, 84, 91, 0.1);
+}
+
+.signal-opp {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 99px;
+  white-space: nowrap;
+  color: #062017;
+  background: linear-gradient(135deg, #34d399, #22c58b);
+}
+
+.signal-card.sell .signal-opp {
+  color: #2a0a0c;
+  background: linear-gradient(135deg, #fb7185, #f2545b);
+}
+
 .signal-card.state {
   flex-direction: row;
   align-items: center;

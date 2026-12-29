@@ -30,6 +30,7 @@ import type {
   ChartType,
   Drawing,
   MarketData,
+  PulseSignal,
   Quote,
   ReplayState,
   SearchResult,
@@ -106,6 +107,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [pulseRequest, setPulseRequest] = useState<PulseRequest | null>(null);
+  const [pulseSignal, setPulseSignal] = useState<PulseSignal | null>(null);
   const [aiMode, setAiMode] = useState<AiSource | null>(null);
   const [compareSymbol, setCompareSymbol] = useState<string | null>(null);
   const [compareSeries, setCompareSeries] = useState<{ symbol: string; candles: Candle[] } | null>(null);
@@ -493,6 +495,13 @@ export default function App() {
   }, [market?.quote.low52, baseCandles, timeframe]);
 
   const symbolDrawings = useMemo(() => drawings.filter((d) => d.symbol === symbol), [drawings, symbol]);
+
+  /* Señal vigente solo si coincide con el activo y la temporalidad del gráfico. */
+  const chartSignal = useMemo<PulseSignal | null>(() => {
+    if (replay.active || !pulseSignal) return null;
+    if (pulseSignal.symbol !== symbol || pulseSignal.timeframe !== timeframe) return null;
+    return pulseSignal;
+  }, [pulseSignal, symbol, timeframe, replay.active]);
 
   const compareOverlay = useMemo<CompareOverlay | null>(() => {
     if (!compareSymbol || !compareSeries || compareSeries.symbol !== compareSymbol) return null;
@@ -922,6 +931,7 @@ export default function App() {
           aiMode={aiMode}
           request={pulseRequest}
           onRequestHandled={handleRequestHandled}
+          onSignal={setPulseSignal}
         />
       </div>
       {dockTab === 'screener' ? (
@@ -1028,6 +1038,7 @@ export default function App() {
             onToggleWatchlist={toggleCurrentWatchlist}
             compare={compareOverlay}
             onSetCompare={handleSetCompare}
+            pulseSignal={chartSignal}
             onToast={(title, message, kind) => notify(kind ?? 'info', title, message)}
           />
 

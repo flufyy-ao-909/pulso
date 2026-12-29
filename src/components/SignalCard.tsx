@@ -2,6 +2,7 @@ import { AlertTriangle, RefreshCw, ShieldAlert, Sparkles } from 'lucide-react';
 import type { PulseSignal } from '../types';
 import { AI_SOURCE_LABELS } from '../types';
 import { cn, formatPrice } from '../lib/format';
+import { isGoodOpportunity, OPPORTUNITY_MIN_CONFIDENCE } from '../lib/priceProjection';
 
 interface SignalCardProps {
   signal: PulseSignal | null;
@@ -41,13 +42,22 @@ export default function SignalCard({ signal, loading, error, onRetry, onAsk }: S
   const meta = SIGNAL_META[signal.signal];
   const plan = signal.plan;
   const sourceLabel = AI_SOURCE_LABELS[signal.source] || 'Motor local';
+  const opportunity = isGoodOpportunity(signal);
   return (
-    <article className={cn('signal-card', meta.cls)}>
+    <article className={cn('signal-card', meta.cls, opportunity && 'opportunity')}>
       <header className="signal-head">
         <div className="signal-head-title">
           <Sparkles size={13} />
           <strong>Señal Pulse AI</strong>
           <span className="signal-engine">{sourceLabel}</span>
+          {opportunity ? (
+            <span
+              className="signal-opp"
+              title={`Buena oportunidad: confianza ≥ ${OPPORTUNITY_MIN_CONFIDENCE} % con plan operativo`}
+            >
+              Oportunidad
+            </span>
+          ) : null}
         </div>
         <div className="signal-head-actions">
           {signal.higher ? (

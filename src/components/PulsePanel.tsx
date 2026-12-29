@@ -32,6 +32,8 @@ interface PulsePanelProps {
   aiMode: AiSource | null;
   request: PulseRequest | null;
   onRequestHandled: () => void;
+  /** Avisa a la app de la señal vigente para dibujar la estimación en el gráfico. */
+  onSignal: (signal: PulseSignal | null) => void;
 }
 
 const THINKING_STEPS = [
@@ -80,6 +82,7 @@ export default function PulsePanel({
   aiMode,
   request,
   onRequestHandled,
+  onSignal,
 }: PulsePanelProps) {
   const [messages, setMessages] = useState<PulseMessage[]>([]);
   const [input, setInput] = useState('');
@@ -131,6 +134,7 @@ export default function PulsePanel({
     const tf = context?.timeframe;
     if (!sym || !tf) {
       setSignal(null);
+      onSignal(null);
       setSignalLoading(false);
       return;
     }
@@ -152,6 +156,7 @@ export default function PulsePanel({
       .then((data) => {
         if (cancelled) return;
         setSignal(data);
+        onSignal(data);
         setSignalLoading(false);
         registerSignal(data);
       })
@@ -164,7 +169,7 @@ export default function PulsePanel({
       cancelled = true;
       controller.abort();
     };
-  }, [contextKey, signalNonce]);
+  }, [contextKey, signalNonce, onSignal]);
 
   useEffect(() => {
     return () => stopAnimation();

@@ -26,6 +26,7 @@ import type {
   ChartType,
   Drawing,
   MarketData,
+  PulseSignal,
   Quote,
   ReplayState,
   SearchResult,
@@ -79,6 +80,8 @@ interface ChartPanelProps {
   onToggleWatchlist: () => void;
   compare: CompareOverlay | null;
   onSetCompare: (symbol: string | null) => void;
+  /** Señal vigente de Pulse AI para el activo y temporalidad visibles. */
+  pulseSignal: PulseSignal | null;
   onToast: (title: string, message?: string, kind?: Toast['kind']) => void;
 }
 
@@ -134,6 +137,7 @@ export default function ChartPanel({
   onToggleWatchlist,
   compare,
   onSetCompare,
+  pulseSignal,
   onToast,
 }: ChartPanelProps) {
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -468,6 +472,7 @@ export default function ChartPanel({
           fitKey={fitKey}
           replayActive={replay.active}
           compare={compare}
+          projection={pulseSignal}
           onHover={setHoverIndex}
           onDrawingReady={setDrawingApi}
         />

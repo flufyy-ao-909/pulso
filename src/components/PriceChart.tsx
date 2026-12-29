@@ -21,7 +21,7 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import type { Candle, ChartSettings, ChartType, Timeframe } from '../types';
+import type { Candle, ChartSettings, ChartType, PulseSignal, Timeframe } from '../types';
 import {
   INDICATOR_DEF_MAP,
   adxFull,
@@ -54,6 +54,11 @@ import { priceDecimals } from '../lib/format';
 import { isIntraday } from '../types';
 import type { IndicatorConfig } from '../lib/indicators';
 import { VolumeProfilePrimitive, type VolumeProfileOptions } from '../lib/volumeProfile';
+import {
+  PriceProjectionPrimitive,
+  projectionHorizonBars,
+  type PriceProjectionOptions,
+} from '../lib/priceProjection';
 
 export interface DrawingApi {
   chart: IChartApi;
@@ -77,6 +82,8 @@ interface PriceChartProps {
   fitKey: string;
   replayActive: boolean;
   compare: CompareOverlay | null;
+  /** Señal de Pulse AI para dibujar la estimación de precio y la oportunidad. */
+  projection: PulseSignal | null;
   onHover: (index: number | null) => void;
   onDrawingReady: (api: DrawingApi | null) => void;
 }
@@ -149,6 +156,7 @@ export default function PriceChart({
   fitKey,
   replayActive,
   compare,
+  projection,
   onHover,
   onDrawingReady,
 }: PriceChartProps) {
@@ -159,6 +167,8 @@ export default function PriceChart({
   const compareSeriesRef = useRef<ISeriesApi<SeriesType> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const vpRef = useRef<VolumeProfilePrimitive | null>(null);
+  const projectionRef = useRef<PriceProjectionPrimitive | null>(null);
+  const projectionFitRef = useRef<string>('');
   const pivotLinesRef = useRef<IPriceLine[]>([]);
   const candlesRef = useRef<Candle[]>(candles);
   candlesRef.current = candles;
@@ -273,6 +283,7 @@ export default function PriceChart({
       compareSeriesRef.current = null;
       markersRef.current = null;
       vpRef.current = null;
+      projectionRef.current = null;
       pivotLinesRef.current = [];
       onDrawingReadyRef.current?.(null);
     };
@@ -311,6 +322,7 @@ export default function PriceChart({
     }
     markersRef.current = null;
     vpRef.current = null;
+    projectionRef.current = null;
     pivotLinesRef.current = [];
 
     const price = candlesRef.current[candlesRef.current.length - 1]?.close ?? 100;
@@ -959,6 +971,29 @@ export default function PriceChart({
       }
     }
 
+    /* Estimación de precio y oportunidad de Pulse AI (primitivo sobre el panel principal) */
+    if (projection && candles.length) {
+      const options: PriceProjectionOptions = { candles, timeframe, signal: projection };
+      if (!projectionRef.current) {
+        const primitive = new PriceProjectionPrimitive(options);
+        try {
+          main.attachPrimitive(primitive);
+          projectionRef.current = primitive;
+        } catch {
+          projectionRef.current = null;
+        }
+      } else {
+        projectionRef.current.update(options);
+      }
+    } else if (projectionRef.current) {
+      try {
+        main.detachPrimitive(projectionRef.current);
+      } catch {
+        /* noop */
+      }
+      projectionRef.current = null;
+    }
+
     /* Serie de comparación (normalizada al primer precio común) */
     const cmpSeries = compareSeriesRef.current;
     if (cmpSeries) {
@@ -993,7 +1028,27 @@ export default function PriceChart({
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, len - bars), to: len + 4 });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candles, chartType, sig, timeframe, compare]);
+  }, [candles, chartType, sig, timeframe, compare, projection]);
+
+  /* Deja espacio a la derecha y encuadra la estimación cuando aparece o cambia */
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const bars = projection ? projectionHorizonBars(timeframe) : 0;
+    chart.applyOptions({ timeScale: { rightOffset: bars ? bars + 4 : 5 } });
+    if (!projection || replayActive) return;
+    const key = `${fitKey}|${projection.symbol}|${projection.timeframe}|${projection.signal}|${projection.analyzedAt}`;
+    if (projectionFitRef.current === key) return;
+    const len = candlesRef.current.length;
+    if (len < 2) return;
+    const range = chart.timeScale().getVisibleLogicalRange();
+    if (!range) return;
+    projectionFitRef.current = key;
+    const targetTo = len - 1 + bars + 4;
+    if (range.to < targetTo - 1) {
+      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, range.from), to: targetTo });
+    }
+  }, [projection, fitKey, timeframe, replayActive, candles.length]);
 
   /* Replay range handling */
   useEffect(() => {
