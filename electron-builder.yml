@@ -1,0 +1,37 @@
+appId: com.pulso.terminal
+productName: Pulso
+copyright: Copyright © 2026 flufyy-ao-909
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - server/**/*
+  - shared/**/*
+  - desktop/**/*
+  - package.json
+  - '!**/.env'
+  - '!**/.env.*'
+  - '!**/*.map'
+asar: false
+npmRebuild: false
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: Pulso
+  uninstallDisplayName: Pulso
+  artifactName: Pulso-Setup-${version}.${ext}
+portable:
+  artifactName: Pulso-Portable-${version}.${ext}
