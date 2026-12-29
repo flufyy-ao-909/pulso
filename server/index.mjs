@@ -267,6 +267,47 @@ function aggregateCandles(candles, bucketSeconds) {
   return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
 }
 
+const TF_SECONDS = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '30m': 1800,
+  '1h': 3600,
+  '4h': 14400,
+  '1D': 86400,
+  '1W': 604800,
+  '1M': 31 * 86400,
+};
+
+/** True si el precio pertenece a la vela que empieza en candleTime. */
+function priceFitsCandle(candleTime, quoteTime, timeframe) {
+  if (!quoteTime || quoteTime < candleTime) return false;
+  if (timeframe === '1M') {
+    const a = new Date(candleTime * 1000);
+    const b = new Date(quoteTime * 1000);
+    return a.getUTCFullYear() === b.getUTCFullYear() && a.getUTCMonth() === b.getUTCMonth();
+  }
+  const period = TF_SECONDS[timeframe] || 0;
+  return period > 0 && quoteTime < candleTime + period;
+}
+
+/** Aplica el último precio a la vela en curso. Devuelve el instante del precio si lo aplicó. */
+function applyLiveToLastCandle(candles, timeframe, price, quoteTime) {
+  if (!Array.isArray(candles) || !candles.length) return 0;
+  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(quoteTime) || quoteTime <= 0) return 0;
+  const last = candles[candles.length - 1];
+  if (!priceFitsCandle(last.time, quoteTime, timeframe)) return 0;
+  last.close = price;
+  last.high = Math.max(last.high, price);
+  last.low = Math.min(last.low, price);
+  return quoteTime;
+}
+
+function yahooQuoteTime(meta) {
+  const t = Math.floor(firstNum(meta?.regularMarketTime, 0));
+  return t > 0 ? t : 0;
+}
+
 function derivePrevClose(meta, price, fallback) {
   const prev = Number(meta?.previousClose);
   if (Number.isFinite(prev) && prev > 0) return prev;
@@ -303,6 +344,7 @@ function buildYahooQuote(meta, candles, fallbackInfo, symbolOverride, sourceOver
     volume: firstNum(meta?.regularMarketVolume, last.volume),
     high52: firstNum(meta?.fiftyTwoWeekHigh, 0) || null,
     low52: firstNum(meta?.fiftyTwoWeekLow, 0) || null,
+    quoteTime: yahooQuoteTime(meta),
     updatedAt: Date.now(),
   };
 }
@@ -327,6 +369,9 @@ async function yahooMarketData(rawSymbol, timeframe, info = null) {
   if (plan.aggregate) candles = aggregateCandles(candles, plan.aggregate * 3600);
   if (candles.length > 900) candles = candles.slice(-900);
   const meta = result.meta || {};
+  /* La vela en curso se completa con el último precio conocido. */
+  const livePrice = firstNum(meta.regularMarketPrice, 0);
+  applyLiveToLastCandle(candles, timeframe, livePrice, yahooQuoteTime(meta));
   const quote = buildYahooQuote(meta, candles, info, rawSymbol);
   quote.name = info?.name || meta.longName || meta.shortName || rawSymbol;
   quote.category = info?.category || inferCategory(rawSymbol, meta.instrumentType);
@@ -398,6 +443,7 @@ async function binanceMarketData(symbol, timeframe, info) {
     quoteVolume: firstNum(ticker.quoteVolume, 0),
     high52: null,
     low52: null,
+    quoteTime: Math.floor(firstNum(ticker.closeTime, Date.now()) / 1000),
     updatedAt: Date.now(),
   };
   return {
@@ -414,10 +460,11 @@ async function binanceMarketData(symbol, timeframe, info) {
   };
 }
 
-async function getMarketData(symbol, timeframe = '1h') {
+async function getMarketData(symbol, timeframe = '1h', options = {}) {
   const tf = TIMEFRAMES.includes(timeframe) ? timeframe : '1h';
   const key = `candles:${symbol}:${tf}`;
-  const ttl = tf === '1m' || tf === '5m' ? 15000 : 30000;
+  /* fresh=true salta la caché: se usa al empezar una vela nueva. */
+  const ttl = options.fresh ? 0 : tf === '1m' || tf === '5m' ? 15000 : 30000;
   return withCache(key, ttl, async () => {
     const info = BY_SYMBOL.get(symbol);
     if (info?.binance) {
@@ -452,7 +499,7 @@ async function getMarketData(symbol, timeframe = '1h') {
 
 async function getBinanceQuotes(symbols) {
   if (!symbols.length) return {};
-  return withCache(`quotes:binance:${symbols.join(',')}`, 8000, async () => {
+  return withCache(`quotes:binance:${symbols.join(',')}`, 4000, async () => {
     const out = {};
     const apply = (ticker) => {
       if (!ticker?.symbol) return;
@@ -474,6 +521,7 @@ async function getBinanceQuotes(symbols) {
         prevClose: price - change,
         volume: firstNum(ticker.volume, 0),
         quoteVolume: firstNum(ticker.quoteVolume, 0),
+        quoteTime: Math.floor(firstNum(ticker.closeTime, Date.now()) / 1000),
         updatedAt: Date.now(),
       };
     };
@@ -503,7 +551,7 @@ async function getBinanceQuotes(symbols) {
 
 async function getYahooQuotes(symbols) {
   if (!symbols.length) return {};
-  return withCache(`quotes:yahoo:${[...symbols].sort().join(',')}`, 10000, async () => {
+  return withCache(`quotes:yahoo:${[...symbols].sort().join(',')}`, 5000, async () => {
     const out = {};
     try {
       const url =
@@ -515,9 +563,19 @@ async function getYahooQuotes(symbols) {
         const entry = data?.[symbol];
         if (!entry) continue;
         const closes = Array.isArray(entry.close) ? entry.close : [];
+        const stamps = Array.isArray(entry.timestamp) ? entry.timestamp : [];
+        let lastValid = -1;
+        for (let i = closes.length - 1; i >= 0; i -= 1) {
+          const value = closes[i];
+          if (value !== null && value !== undefined && Number.isFinite(Number(value))) {
+            lastValid = i;
+            break;
+          }
+        }
+        if (lastValid < 0) continue;
         const valid = closes.filter((n) => n !== null && n !== undefined && Number.isFinite(Number(n)));
-        if (!valid.length) continue;
-        const price = Number(valid[valid.length - 1]);
+        const price = Number(closes[lastValid]);
+        const quoteTime = Math.floor(firstNum(stamps[lastValid], 0));
         const prevClose = firstNum(entry.previousClose, entry.chartPreviousClose, price);
         const change = price - prevClose;
         const info = BY_SYMBOL.get(symbol) || {};
@@ -533,6 +591,7 @@ async function getYahooQuotes(symbols) {
           prevClose,
           high: Math.max(...valid),
           low: Math.min(...valid),
+          quoteTime,
           updatedAt: Date.now(),
         };
       }
@@ -1289,9 +1348,10 @@ app.get('/api/health', (req, res) => {
 app.get('/api/candles', async (req, res) => {
   const symbol = String(req.query.symbol || 'BTCUSDT').trim();
   const timeframe = String(req.query.timeframe || '1h').trim();
+  const fresh = req.query.fresh === '1' || req.query.fresh === 'true';
   if (!symbol) return res.status(400).json({ error: 'Falta el símbolo' });
   try {
-    const data = await getMarketData(symbol, timeframe);
+    const data = await getMarketData(symbol, timeframe, { fresh });
     res.json(data);
   } catch (error) {
     res.status(502).json({ error: error?.message || `No se pudieron cargar los datos de ${symbol}` });

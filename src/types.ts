@@ -36,6 +36,8 @@ export interface Quote {
   quoteVolume?: number;
   high52?: number | null;
   low52?: number | null;
+  /** Instante (segundos) del último precio de mercado; sirve para saber a qué vela pertenece. */
+  quoteTime?: number;
   updatedAt?: number;
 }
 

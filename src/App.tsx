@@ -23,6 +23,7 @@ import SearchModal from './components/SearchModal';
 import IndicatorModal from './components/IndicatorModal';
 import AlertModal from './components/AlertModal';
 import SettingsModal from './components/SettingsModal';
+import { timeframeToSeconds } from './types';
 import type {
   AiSource,
   Alert,
@@ -74,6 +75,69 @@ function compareColor(symbol: string): string {
   return COMPARE_COLORS[hash % COMPARE_COLORS.length];
 }
 
+/** Último precio en vivo recibido para el activo del gráfico. */
+interface LiveQuote {
+  symbol: string;
+  timeframe: Timeframe;
+  price: number;
+  quoteTime: number;
+  at: number;
+}
+
+/** True si el precio ya pertenece a una vela posterior a lastTime. */
+function priceRolledToNextCandle(lastTime: number, quoteTime: number, timeframe: Timeframe): boolean {
+  if (!quoteTime || quoteTime <= 0) return false;
+  if (timeframe === '1M') {
+    const a = new Date(lastTime * 1000);
+    const b = new Date(quoteTime * 1000);
+    return b.getUTCFullYear() * 12 + b.getUTCMonth() > a.getUTCFullYear() * 12 + a.getUTCMonth();
+  }
+  return quoteTime >= lastTime + timeframeToSeconds(timeframe);
+}
+
+/** Actualiza la vela en curso con el último precio. Devuelve el mismo array si no cambia nada. */
+function applyLivePrice(candles: Candle[], price: number, quoteTime: number, timeframe: Timeframe): Candle[] {
+  if (!candles.length || !Number.isFinite(price) || price <= 0 || !quoteTime || quoteTime <= 0) return candles;
+  const last = candles[candles.length - 1];
+  if (quoteTime < last.time || priceRolledToNextCandle(last.time, quoteTime, timeframe)) return candles;
+  const high = Math.max(last.high, price);
+  const low = Math.min(last.low, price);
+  if (last.close === price && last.high === high && last.low === low) return candles;
+  const next = candles.slice();
+  next[next.length - 1] = { ...last, close: price, high, low };
+  return next;
+}
+
+/** Mezcla una recarga de velas con el estado actual sin perder el precio en vivo. */
+function mergeFreshMarket(prev: MarketData, fresh: MarketData, live: LiveQuote | null, timeframe: Timeframe): MarketData {
+  const wsDriven = fresh.source === 'Binance' && fresh.category === 'crypto';
+  const prevLast = prev.candles[prev.candles.length - 1];
+  const freshLast = fresh.candles[fresh.candles.length - 1];
+  let candles = fresh.candles;
+  if (prevLast && freshLast && freshLast.time < prevLast.time) {
+    /* Respuesta más antigua que lo ya pintado: conserva las velas actuales. */
+    candles = prev.candles;
+  }
+  let quote =
+    (fresh.quote.updatedAt ?? 0) >= (prev.quote.updatedAt ?? 0) ? fresh.quote : { ...prev.quote, ...fresh.quote };
+  if (!wsDriven && live && live.symbol === fresh.symbol && live.timeframe === timeframe) {
+    candles = applyLivePrice(candles, live.price, live.quoteTime, timeframe);
+    if (live.quoteTime >= (quote.quoteTime ?? 0)) {
+      const prevClose = quote.prevClose ?? quote.price - quote.change;
+      const change = live.price - prevClose;
+      quote = {
+        ...quote,
+        price: live.price,
+        change,
+        changePercent: prevClose ? (change / prevClose) * 100 : 0,
+        quoteTime: live.quoteTime,
+        updatedAt: Math.max(quote.updatedAt ?? 0, live.at),
+      };
+    }
+  }
+  return { ...fresh, candles, quote, updatedAt: Math.max(fresh.updatedAt, prev.updatedAt) };
+}
+
 export default function App() {
   const [initial] = useState<SavedLayout>(() => loadStoredLayout());
   const [narrow, setNarrow] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 1180 : false));
@@ -115,6 +179,14 @@ export default function App() {
   const [compareSeries, setCompareSeries] = useState<{ symbol: string; candles: Candle[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const liveBaseRef = useRef<LiveBase | null>(null);
+  const liveQuoteRef = useRef<LiveQuote | null>(null);
+  const marketRef = useRef<MarketData | null>(null);
+  const timeframeRef = useRef<Timeframe>(timeframe);
+  const replayActiveRef = useRef(replay.active);
+  const forcedRefreshRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  marketRef.current = market;
+  timeframeRef.current = timeframe;
+  replayActiveRef.current = replay.active;
 
   const notify = useCallback((kind: Toast['kind'], title: string, message?: string) => {
     const id = uid('toast');
@@ -162,12 +234,49 @@ export default function App() {
   /* Market data: candles + live updates                                 */
   /* ------------------------------------------------------------------ */
 
+  /** Recarga las velas del activo actual. Con force=true salta la caché del servidor
+      (se usa al empezar una vela nueva, para que aparezca en cuanto el mercado la publica). */
+  const refreshCandles = useCallback(async (force = false) => {
+    const current = marketRef.current;
+    if (!current || replayActiveRef.current) return;
+    const activeSymbol = current.symbol;
+    const tf = timeframeRef.current;
+    const key = `${activeSymbol}:${tf}`;
+    if (force) {
+      const nowMs = Date.now();
+      if (forcedRefreshRef.current.key === key && nowMs - forcedRefreshRef.current.at < 12000) return;
+      forcedRefreshRef.current = { key, at: nowMs };
+    }
+    try {
+      const response = await fetch(
+        `/api/candles?symbol=${encodeURIComponent(activeSymbol)}&timeframe=${encodeURIComponent(tf)}${force ? '&fresh=1' : ''}`,
+      );
+      if (!response.ok) return;
+      const data = (await response.json()) as MarketData;
+      if (data.symbol !== activeSymbol) return;
+      setMarket((prev) => {
+        if (!prev || prev.symbol !== activeSymbol) return prev;
+        return mergeFreshMarket(prev, data, liveQuoteRef.current, tf);
+      });
+      liveBaseRef.current = {
+        symbol: data.symbol,
+        prevClose: data.quote.prevClose ?? data.quote.price - data.quote.change,
+        name: data.name,
+        high: data.quote.high,
+        low: data.quote.low,
+      };
+    } catch {
+      /* reintento en el siguiente ciclo */
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
     setMarket(null);
+    liveQuoteRef.current = null;
     setReplay({ active: false, index: 0, playing: false, speed: 1 });
     fetch(`/api/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`, {
       signal: controller.signal,
@@ -218,6 +327,26 @@ export default function App() {
         const data = await response.json().catch(() => ({}));
         const list: Quote[] = Array.isArray(data.quotes) ? data.quotes : [];
         if (cancelled || !list.length) return;
+        const nowMs = Date.now();
+
+        /* Precio en vivo para la vela en curso (acciones, ETF, índices, divisas y cripto de respaldo).
+           Las cripto de Binance ya se actualizan por WebSocket. */
+        const current = marketRef.current;
+        if (current && current.symbol === symbol && !(current.source === 'Binance' && current.category === 'crypto')) {
+          const liveQuote = list.find((item) => item.symbol === symbol && Number.isFinite(item.price) && item.price > 0);
+          const lastCandle = current.candles[current.candles.length - 1];
+          if (liveQuote && lastCandle) {
+            const tf = timeframeRef.current;
+            const quoteTime =
+              liveQuote.quoteTime && liveQuote.quoteTime > 0 ? liveQuote.quoteTime : Math.floor(nowMs / 1000);
+            liveQuoteRef.current = { symbol, timeframe: tf, price: liveQuote.price, quoteTime, at: nowMs };
+            if (priceRolledToNextCandle(lastCandle.time, quoteTime, tf)) {
+              /* El precio ya es de la vela siguiente: pide las velas nuevas sin esperar. */
+              void refreshCandles(true);
+            }
+          }
+        }
+
         setQuotes((prev) => {
           const next = { ...prev };
           for (const quote of list) {
@@ -231,18 +360,27 @@ export default function App() {
           if (!quote) return prev;
           const prevUpdated = prev.quote.updatedAt ?? 0;
           if ((quote.updatedAt ?? 0) < prevUpdated) return prev;
+          const nextQuote: Quote = {
+            ...prev.quote,
+            ...quote,
+            open: quote.open ?? prev.quote.open,
+            high: quote.high ?? prev.quote.high,
+            low: quote.low ?? prev.quote.low,
+            volume: quote.volume ?? prev.quote.volume,
+            high52: quote.high52 ?? prev.quote.high52,
+            low52: quote.low52 ?? prev.quote.low52,
+          };
+          const wsDriven = prev.source === 'Binance' && prev.category === 'crypto';
+          if (wsDriven) return { ...prev, quote: nextQuote };
+          const tf = timeframeRef.current;
+          const quoteTime =
+            quote.quoteTime && quote.quoteTime > 0 ? quote.quoteTime : Math.floor(nowMs / 1000);
+          const candles = applyLivePrice(prev.candles, quote.price, quoteTime, tf);
           return {
             ...prev,
-            quote: {
-              ...prev.quote,
-              ...quote,
-              open: quote.open ?? prev.quote.open,
-              high: quote.high ?? prev.quote.high,
-              low: quote.low ?? prev.quote.low,
-              volume: quote.volume ?? prev.quote.volume,
-              high52: quote.high52 ?? prev.quote.high52,
-              low52: quote.low52 ?? prev.quote.low52,
-            },
+            candles,
+            quote: { ...nextQuote, quoteTime },
+            updatedAt: candles === prev.candles ? prev.updatedAt : Math.max(prev.updatedAt, nowMs),
           };
         });
       } catch {
@@ -250,39 +388,22 @@ export default function App() {
       }
     };
     void loadQuotes();
-    const timer = window.setInterval(loadQuotes, 15000);
+    const timer = window.setInterval(loadQuotes, 5000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [pollKey]);
+  }, [pollKey, symbol, refreshCandles]);
 
-  /* Refresh non-crypto candles periodically */
+  /* Recarga las velas cada 45 s: corrige huecos, volumen y añade la vela nueva si el mercado ya la publicó. */
   useEffect(() => {
     if (!market || replay.active) return;
     if (market.source === 'Binance') return;
-    const activeSymbol = market.symbol;
-    const timer = window.setInterval(async () => {
-      try {
-        const response = await fetch(
-          `/api/candles?symbol=${encodeURIComponent(activeSymbol)}&timeframe=${encodeURIComponent(timeframe)}`,
-        );
-        if (!response.ok) return;
-        const data = (await response.json()) as MarketData;
-        setMarket((prev) => (prev && prev.symbol === activeSymbol ? data : prev));
-        liveBaseRef.current = {
-          symbol: data.symbol,
-          prevClose: data.quote.prevClose ?? data.quote.price - data.quote.change,
-          name: data.name,
-          high: data.quote.high,
-          low: data.quote.low,
-        };
-      } catch {
-        /* silent retry on next tick */
-      }
+    const timer = window.setInterval(() => {
+      void refreshCandles(false);
     }, 45000);
     return () => window.clearInterval(timer);
-  }, [market?.symbol, market?.source, timeframe, replay.active]);
+  }, [market?.symbol, market?.source, timeframe, replay.active, refreshCandles]);
 
   /* Binance WebSocket for live crypto candles */
   const wsSymbol = market?.source === 'Binance' && market?.category === 'crypto' ? market.symbol : null;

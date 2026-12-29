@@ -111,7 +111,8 @@ export default function SettingsModal({ open, onClose, settings, onChange, aiMod
             <strong>Datos en vivo y bajo demanda</strong>
             <span>
               Cripto se obtiene de Binance (velas y cotizaciones en tiempo real por WebSocket). Acciones, ETF, índices, divisas y
-              materias primas se obtienen de Yahoo Finance y pueden tener retraso. Esta app es una demostración educativa.
+              materias primas se obtienen de Yahoo Finance: la vela en curso y el precio se actualizan cada pocos segundos, aunque
+              los datos pueden tener retraso. Esta app es una demostración educativa.
             </span>
           </div>
         </div>
