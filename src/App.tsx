@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import TopBar from './components/TopBar';
 import HomeScreen from './components/HomeScreen';
+import PortfolioScreen from './components/PortfolioScreen';
 import ToolRail from './components/ToolRail';
 import ChartPanel from './components/ChartPanel';
 import WatchlistPanel from './components/WatchlistPanel';
@@ -27,11 +28,15 @@ import { timeframeToSeconds } from './types';
 import type {
   AiSource,
   Alert,
+  BuyOpportunity,
   Candle,
   ChartSettings,
   ChartType,
   Drawing,
   MarketData,
+  PortfolioContext,
+  PortfolioState,
+  PortfolioTrade,
   PulseSignal,
   Quote,
   ReplayState,
@@ -45,11 +50,18 @@ import { buildPulseContext, computeAnalysis } from './lib/analysis';
 import type { IndicatorConfig } from './lib/indicators';
 import {
   defaultLayout,
+  defaultPortfolio,
+  loadBuyAlertsEnabled,
+  loadBuyNotified,
   loadStoredAlerts,
   loadStoredLayout,
+  loadStoredPortfolio,
   normalizeLayout,
+  saveBuyAlertsEnabled,
+  saveBuyNotified,
   saveStoredAlerts,
   saveStoredLayout,
+  saveStoredPortfolio,
   type DockTabId,
   type RightTab,
   type SavedLayout,
@@ -153,7 +165,9 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTab>(initial.rightTab);
   const [dockOpen, setDockOpen] = useState(initial.dockOpen);
   const [dockTab, setDockTab] = useState<DockTabId>(initial.dockTab);
-  const [view, setView] = useState<'home' | 'terminal'>('home');
+  const [view, setView] = useState<'home' | 'terminal' | 'portfolio'>('home');
+  const [portfolio, setPortfolio] = useState<PortfolioState>(() => loadStoredPortfolio());
+  const [buyAlertsEnabled, setBuyAlertsEnabled] = useState<boolean>(() => loadBuyAlertsEnabled());
 
   const [market, setMarket] = useState<MarketData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -313,8 +327,11 @@ export default function App() {
     };
   }, [symbol, timeframe, reloadNonce]);
 
-  /* Poll quotes for watchlist + active symbol (also feeds the header price) */
-  const pollSymbols = useMemo(() => Array.from(new Set([...watchlist, symbol])), [watchlist, symbol]);
+  /* Poll quotes for watchlist + active symbol + positions of the paper portfolio */
+  const pollSymbols = useMemo(
+    () => Array.from(new Set([...watchlist, symbol, ...portfolio.positions.map((position) => position.symbol)])),
+    [watchlist, symbol, portfolio.positions],
+  );
   const pollKey = pollSymbols.join(',');
 
   useEffect(() => {
@@ -617,6 +634,38 @@ export default function App() {
     return null;
   }, [market?.quote.low52, baseCandles, timeframe]);
 
+  /* Cartera virtual valorada con los últimos precios disponibles. */
+  const portfolioContext = useMemo<PortfolioContext>(() => {
+    const positions = portfolio.positions.map((position) => {
+      const live = market?.symbol === position.symbol ? market.quote.price : quotes[position.symbol]?.price;
+      const price = Number.isFinite(live) && (live as number) > 0 ? (live as number) : position.avgPrice;
+      const value = price * position.qty;
+      const pnl = (price - position.avgPrice) * position.qty;
+      const pnlPct = position.avgPrice > 0 ? (price / position.avgPrice - 1) * 100 : 0;
+      return {
+        symbol: position.symbol,
+        name: position.name,
+        qty: position.qty,
+        avgPrice: position.avgPrice,
+        price,
+        value,
+        pnl,
+        pnlPct,
+      };
+    });
+    const invested = positions.reduce((sum, item) => sum + item.value, 0);
+    const equity = portfolio.cash + invested;
+    return {
+      cash: portfolio.cash,
+      initialCash: portfolio.initialCash,
+      equity,
+      invested,
+      pnl: equity - portfolio.initialCash,
+      pnlPct: portfolio.initialCash > 0 ? (equity / portfolio.initialCash - 1) * 100 : 0,
+      positions: positions.map((item) => ({ ...item, weight: equity > 0 ? (item.value / equity) * 100 : 0 })),
+    };
+  }, [portfolio, quotes, market]);
+
   const symbolDrawings = useMemo(() => drawings.filter((d) => d.symbol === symbol), [drawings, symbol]);
 
   /* Señal vigente solo si coincide con el activo y la temporalidad del gráfico. */
@@ -678,6 +727,10 @@ export default function App() {
   useEffect(() => {
     saveStoredAlerts(alerts);
   }, [alerts]);
+
+  useEffect(() => {
+    saveStoredPortfolio(portfolio);
+  }, [portfolio]);
 
   const applyLayout = useCallback(
     (layout: SavedLayout) => {
@@ -823,6 +876,12 @@ export default function App() {
     if (!next && tool !== 'cursor') setTool('cursor');
   }, [drawingsVisible, tool]);
 
+  const handleGoPortfolio = useCallback(() => {
+    setView('portfolio');
+    setTool('cursor');
+    setReplay({ active: false, index: 0, playing: false, speed: 1 });
+  }, []);
+
   const handleGoHome = useCallback(() => {
     setView('home');
     setTool('cursor');
@@ -923,6 +982,166 @@ export default function App() {
       }
     }
   }, [alerts, quotes, market, replay.active, notify]);
+
+  /* Portafolio con dinero ficticio */
+  const portfolioBuy = useCallback(
+    (targetSymbol: string, name: string, qty: number, price: number) => {
+      if (!targetSymbol || !(qty > 0) || !(price > 0)) return;
+      const total = qty * price;
+      if (total > portfolio.cash + 1e-6) {
+        notify('error', 'Saldo insuficiente', `Necesitas ${formatPrice(total)} $ y tienes ${formatPrice(portfolio.cash)} $.`);
+        return;
+      }
+      const existing = portfolio.positions.find((position) => position.symbol === targetSymbol);
+      const nextPositions = existing
+        ? portfolio.positions.map((position) =>
+            position.symbol === targetSymbol
+              ? {
+                  ...position,
+                  name: name || position.name,
+                  qty: position.qty + qty,
+                  avgPrice: (position.qty * position.avgPrice + qty * price) / (position.qty + qty),
+                }
+              : position,
+          )
+        : [
+            ...portfolio.positions,
+            { symbol: targetSymbol, name: name || targetSymbol, qty, avgPrice: price, openedAt: Date.now() },
+          ];
+      const trade: PortfolioTrade = {
+        id: uid('trade'),
+        symbol: targetSymbol,
+        name: name || targetSymbol,
+        side: 'buy',
+        qty,
+        price,
+        total,
+        at: Date.now(),
+      };
+      setPortfolio({
+        ...portfolio,
+        cash: portfolio.cash - total,
+        positions: nextPositions,
+        trades: [trade, ...portfolio.trades].slice(0, 200),
+      });
+      notify('success', 'Compra virtual ejecutada', `${qty} × ${shortSymbol(targetSymbol)} a ${formatPrice(price)} $`);
+    },
+    [portfolio, notify],
+  );
+
+  const portfolioSell = useCallback(
+    (targetSymbol: string, qty: number, price: number) => {
+      const existing = portfolio.positions.find((position) => position.symbol === targetSymbol);
+      if (!existing || !(qty > 0) || !(price > 0)) return;
+      if (qty > existing.qty + 1e-9) {
+        notify('error', 'Cantidad no disponible', `Solo tienes ${existing.qty} unidades de ${shortSymbol(targetSymbol)}.`);
+        return;
+      }
+      const total = qty * price;
+      const pnl = (price - existing.avgPrice) * qty;
+      const remaining = existing.qty - qty;
+      const nextPositions =
+        remaining > 1e-9
+          ? portfolio.positions.map((position) => (position.symbol === targetSymbol ? { ...position, qty: remaining } : position))
+          : portfolio.positions.filter((position) => position.symbol !== targetSymbol);
+      const trade: PortfolioTrade = {
+        id: uid('trade'),
+        symbol: targetSymbol,
+        name: existing.name,
+        side: 'sell',
+        qty,
+        price,
+        total,
+        pnl,
+        at: Date.now(),
+      };
+      setPortfolio({
+        ...portfolio,
+        cash: portfolio.cash + total,
+        positions: nextPositions,
+        trades: [trade, ...portfolio.trades].slice(0, 200),
+      });
+      notify(
+        pnl >= 0 ? 'success' : 'info',
+        'Venta virtual ejecutada',
+        `${qty} × ${shortSymbol(targetSymbol)} a ${formatPrice(price)} $ · ${pnl >= 0 ? '+' : ''}${formatPrice(pnl)} $`,
+      );
+    },
+    [portfolio, notify],
+  );
+
+  const portfolioReset = useCallback(() => {
+    setPortfolio(defaultPortfolio());
+    notify('info', 'Portafolio reiniciado', 'Vuelves a tener 100.000 $ virtuales.');
+  }, [notify]);
+
+  /* Avisos de compra: el screener de todo el mercado busca activos excelentes para comprar. */
+  const toggleBuyAlerts = useCallback(() => {
+    const next = !buyAlertsEnabled;
+    setBuyAlertsEnabled(next);
+    saveBuyAlertsEnabled(next);
+    if (next && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      try {
+        void Notification.requestPermission();
+      } catch {
+        /* el navegador no permite pedir permiso aquí */
+      }
+    }
+    notify(
+      next ? 'success' : 'info',
+      next ? 'Avisos de compra activados' : 'Avisos de compra desactivados',
+      next ? 'Te avisaré cuando un activo destaque para comprar.' : undefined,
+    );
+  }, [buyAlertsEnabled, notify]);
+
+  useEffect(() => {
+    if (!buyAlertsEnabled) return;
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const response = await fetch('/api/opportunities');
+        if (!response.ok) return;
+        const data = await response.json().catch(() => ({}));
+        if (cancelled) return;
+        const list: BuyOpportunity[] = Array.isArray(data.greatBuys) ? data.greatBuys : [];
+        if (!list.length) return;
+        const now = Date.now();
+        const notified = loadBuyNotified();
+        const fresh = list
+          .filter((item) => !notified[item.symbol] || now - notified[item.symbol] > 24 * 3600 * 1000)
+          .sort((a, b) => b.score - a.score);
+        if (!fresh.length) return;
+        const nextMap: Record<string, number> = { ...notified };
+        for (const item of fresh) nextMap[item.symbol] = now;
+        /* Una notificación por activo cada 24 h; se guarda solo lo más reciente. */
+        const trimmed = Object.fromEntries(Object.entries(nextMap).sort((a, b) => b[1] - a[1]).slice(0, 500));
+        saveBuyNotified(trimmed);
+        const top = fresh.slice(0, 3);
+        const title =
+          fresh.length === 1 ? `Oportunidad de compra: ${shortSymbol(top[0].symbol)}` : `${fresh.length} activos destacan para comprar`;
+        const message =
+          top.map((item) => `${shortSymbol(item.symbol)} (${item.score}/100 · RSI ${Number(item.rsi).toFixed(1)})`).join(' · ') +
+          (fresh.length > 3 ? ` y ${fresh.length - 3} más` : '');
+        notify('alert', title, message);
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification(title, { body: message, tag: 'pulso-oportunidad' });
+          } catch {
+            /* notificaciones del sistema no disponibles */
+          }
+        }
+      } catch {
+        /* se reintenta en el siguiente ciclo */
+      }
+    };
+    const firstTimer = window.setTimeout(() => void check(), 20000);
+    const timer = window.setInterval(() => void check(), 60000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(firstTimer);
+      window.clearInterval(timer);
+    };
+  }, [buyAlertsEnabled, notify]);
 
   /* Replay */
   const startReplay = useCallback(() => {
@@ -1062,6 +1281,7 @@ export default function App() {
           timeframe={timeframe}
           loading={loading}
           aiMode={aiMode}
+          portfolio={portfolioContext}
           request={pulseRequest}
           onRequestHandled={handleRequestHandled}
           onSignal={setPulseSignal}
@@ -1113,6 +1333,9 @@ export default function App() {
         view={view}
         onHome={handleGoHome}
         onTerminal={handleOpenTerminal}
+        onPortfolio={handleGoPortfolio}
+        buyAlerts={buyAlertsEnabled}
+        onToggleBuyAlerts={toggleBuyAlerts}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenPulse={() => {
@@ -1137,6 +1360,18 @@ export default function App() {
           onOpenSymbol={selectSymbol}
           onOpenTerminal={handleOpenTerminal}
           onOpenSearch={() => setSearchOpen(true)}
+          onAskPulse={handleAskPulse}
+        />
+      ) : view === 'portfolio' ? (
+        <PortfolioScreen
+          portfolio={portfolio}
+          context={portfolioContext}
+          watchlist={watchlist}
+          onBuy={portfolioBuy}
+          onSell={portfolioSell}
+          onReset={portfolioReset}
+          onOpenSymbol={selectSymbol}
+          onOpenTerminal={handleOpenTerminal}
           onAskPulse={handleAskPulse}
         />
       ) : (

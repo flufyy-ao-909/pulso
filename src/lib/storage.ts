@@ -7,6 +7,9 @@ import {
   type ChartSettings,
   type ChartType,
   type Drawing,
+  type PortfolioPosition,
+  type PortfolioState,
+  type PortfolioTrade,
   type Timeframe,
 } from '../types';
 import { DEFAULT_INDICATORS, INDICATOR_DEF_MAP, type IndicatorConfig, type IndicatorId } from './indicators';
@@ -15,7 +18,12 @@ export const STORAGE_KEYS = {
   layout: 'pulso.layout.v2',
   alerts: 'pulso.alerts.v1',
   signals: 'pulso.signals.v1',
+  portfolio: 'pulso.portfolio.v1',
+  buyAlerts: 'pulso.buyAlerts.v1',
+  buyNotified: 'pulso.buyNotified.v1',
 };
+
+export const PORTFOLIO_START_CASH = 100000;
 
 export type RightTab = 'watchlist' | 'alerts';
 export type DockTabId = 'pulse' | 'screener' | 'news' | 'ideas' | 'replay' | 'aciertos';
@@ -219,6 +227,94 @@ export function loadStoredAlerts(): Alert[] {
 
 export function saveStoredAlerts(alerts: Alert[]): void {
   saveJSON(STORAGE_KEYS.alerts, alerts);
+}
+
+/* ------------------------------------------------------------------ */
+/* Portafolio con dinero ficticio                                      */
+/* ------------------------------------------------------------------ */
+
+export function defaultPortfolio(): PortfolioState {
+  return { cash: PORTFOLIO_START_CASH, initialCash: PORTFOLIO_START_CASH, positions: [], trades: [] };
+}
+
+function sanitizePortfolio(input: unknown): PortfolioState {
+  const base = defaultPortfolio();
+  if (!input || typeof input !== 'object') return base;
+  const raw = input as Record<string, unknown>;
+  const initialCash = Number(raw.initialCash) > 0 ? Number(raw.initialCash) : PORTFOLIO_START_CASH;
+  const cash = Number.isFinite(Number(raw.cash)) && Number(raw.cash) >= 0 ? Number(raw.cash) : initialCash;
+  const positions: PortfolioPosition[] = [];
+  if (Array.isArray(raw.positions)) {
+    for (const item of raw.positions) {
+      if (!item || typeof item !== 'object') continue;
+      const p = item as Record<string, unknown>;
+      const qty = Number(p.qty);
+      const avgPrice = Number(p.avgPrice);
+      if (typeof p.symbol !== 'string' || !p.symbol.trim() || !(qty > 0) || !(avgPrice > 0)) continue;
+      if (positions.some((x) => x.symbol === p.symbol)) continue;
+      positions.push({
+        symbol: p.symbol.trim().slice(0, 24),
+        name: typeof p.name === 'string' ? p.name.slice(0, 80) : p.symbol,
+        qty,
+        avgPrice,
+        openedAt: Number.isFinite(Number(p.openedAt)) ? Number(p.openedAt) : Date.now(),
+      });
+    }
+  }
+  const trades: PortfolioTrade[] = [];
+  if (Array.isArray(raw.trades)) {
+    for (const item of raw.trades) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as Record<string, unknown>;
+      const qty = Number(t.qty);
+      const price = Number(t.price);
+      if (typeof t.id !== 'string' || typeof t.symbol !== 'string' || (t.side !== 'buy' && t.side !== 'sell')) continue;
+      if (!(qty > 0) || !(price > 0)) continue;
+      trades.push({
+        id: t.id,
+        symbol: t.symbol,
+        name: typeof t.name === 'string' ? t.name.slice(0, 80) : t.symbol,
+        side: t.side,
+        qty,
+        price,
+        total: Number.isFinite(Number(t.total)) ? Number(t.total) : qty * price,
+        ...(t.pnl != null && Number.isFinite(Number(t.pnl)) ? { pnl: Number(t.pnl) } : {}),
+        at: Number.isFinite(Number(t.at)) ? Number(t.at) : Date.now(),
+      });
+    }
+  }
+  return { cash, initialCash, positions, trades: trades.slice(0, 200) };
+}
+
+export function loadStoredPortfolio(): PortfolioState {
+  return sanitizePortfolio(loadJSON<unknown>(STORAGE_KEYS.portfolio, null));
+}
+
+export function saveStoredPortfolio(portfolio: PortfolioState): void {
+  saveJSON(STORAGE_KEYS.portfolio, portfolio);
+}
+
+export function loadBuyAlertsEnabled(): boolean {
+  return loadJSON<boolean>(STORAGE_KEYS.buyAlerts, true);
+}
+
+export function saveBuyAlertsEnabled(enabled: boolean): void {
+  saveJSON(STORAGE_KEYS.buyAlerts, enabled);
+}
+
+export function loadBuyNotified(): Record<string, number> {
+  const raw = loadJSON<unknown>(STORAGE_KEYS.buyNotified, {});
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const at = Number(value);
+    if (Number.isFinite(at)) out[key] = at;
+  }
+  return out;
+}
+
+export function saveBuyNotified(map: Record<string, number>): void {
+  saveJSON(STORAGE_KEYS.buyNotified, map);
 }
 
 export function categoryForSymbol(symbol: string): Category {

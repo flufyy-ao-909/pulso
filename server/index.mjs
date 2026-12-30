@@ -32,8 +32,61 @@ try {
 const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 8787;
 const CATALOG = catalogJson.instruments;
 const BY_SYMBOL = new Map(CATALOG.map((item) => [item.symbol, item]));
-const SCREENER_SYMBOLS = catalogJson.screener;
 const DEFAULT_WATCHLIST = catalogJson.defaultWatchlist;
+
+/* Universo ampliado: pares USDT de Binance que no están en el catálogo fijo. */
+const BINANCE_EXTRA = new Map();
+let binanceUniverseCache = { at: 0, list: [] };
+let binanceTickersCache = { at: 0, map: new Map() };
+const BINANCE_STABLE_BASES = new Set([
+  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'DAI', 'USDP', 'EUR', 'GBP', 'AEUR', 'USD1', 'XUSD', 'EURI', 'USDE', 'BFUSD', 'PAX', 'USDS', 'USDJ',
+]);
+const BINANCE_LEVERAGED = /(UP|DOWN|BULL|BEAR|3L|3S)$/;
+
+function instrumentOf(symbol) {
+  return BY_SYMBOL.get(symbol) || BINANCE_EXTRA.get(symbol) || null;
+}
+
+async function getBinanceTickers(ttlMs = 20000) {
+  if (Date.now() - binanceTickersCache.at < ttlMs && binanceTickersCache.map.size) return binanceTickersCache.map;
+  const data = await fetchJson('https://api.binance.com/api/v3/ticker/24hr', {}, 9000);
+  const map = new Map();
+  if (Array.isArray(data)) for (const ticker of data) if (ticker?.symbol) map.set(ticker.symbol, ticker);
+  binanceTickersCache = { at: Date.now(), map };
+  return map;
+}
+
+/** Pares USDT de Binance con más volumen que no están en el catálogo (hasta 180). */
+async function getBinanceUniverse() {
+  if (Date.now() - binanceUniverseCache.at < 10 * 60 * 1000 && binanceUniverseCache.list.length) return binanceUniverseCache.list;
+  const tickers = await getBinanceTickers(0);
+  const list = [];
+  for (const ticker of tickers.values()) {
+    const symbol = ticker.symbol;
+    if (!symbol.endsWith('USDT')) continue;
+    if (Number(ticker.quoteVolume) < 2_000_000) continue;
+    const base = symbol.slice(0, -4);
+    if (BINANCE_STABLE_BASES.has(base) || /USD/.test(base) || BINANCE_LEVERAGED.test(base)) continue;
+    /* Stablecoins con otro nombre: cotizan pegadas a 1 $ y casi no se mueven. */
+    if (Math.abs(Number(ticker.lastPrice) - 1) < 0.03 && Math.abs(Number(ticker.priceChangePercent)) < 0.4) continue;
+    if (BY_SYMBOL.has(symbol)) continue;
+    BINANCE_EXTRA.set(symbol, {
+      symbol,
+      name: `${base} / USDT`,
+      exchange: 'Binance',
+      category: 'crypto',
+      currency: 'USD',
+      binance: true,
+    });
+    list.push({ symbol, quoteVolume: Number(ticker.quoteVolume) || 0 });
+  }
+  list.sort((a, b) => b.quoteVolume - a.quoteVolume);
+  const trimmed = list.slice(0, 180);
+  const keep = new Set(trimmed.map((item) => item.symbol));
+  for (const symbol of Array.from(BINANCE_EXTRA.keys())) if (!keep.has(symbol)) BINANCE_EXTRA.delete(symbol);
+  binanceUniverseCache = { at: Date.now(), list: trimmed.map((item) => BINANCE_EXTRA.get(item.symbol)) };
+  return binanceUniverseCache.list;
+}
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -161,8 +214,9 @@ async function mapLimit(items, limit, worker) {
 }
 
 function inferCategory(symbol, yahooType = '') {
-  const known = BY_SYMBOL.get(symbol);
+  const known = instrumentOf(symbol);
   if (known) return known.category;
+  if (/USDT$/.test(symbol)) return 'crypto';
   switch (String(yahooType).toUpperCase()) {
     case 'EQUITY':
       return 'stock';
@@ -326,7 +380,7 @@ function buildYahooQuote(meta, candles, fallbackInfo, symbolOverride, sourceOver
   );
   const change = price - prevClose;
   const changePercent = prevClose ? (change / prevClose) * 100 : 0;
-  const info = BY_SYMBOL.get(symbolOverride || meta?.symbol) || fallbackInfo || {};
+  const info = instrumentOf(symbolOverride || meta?.symbol) || fallbackInfo || {};
   return {
     symbol: symbolOverride || meta?.symbol || '',
     name: meta?.longName || meta?.shortName || info.name || symbolOverride || meta?.symbol || '',
@@ -466,7 +520,7 @@ async function getMarketData(symbol, timeframe = '1h', options = {}) {
   /* fresh=true salta la caché: se usa al empezar una vela nueva. */
   const ttl = options.fresh ? 0 : tf === '1m' || tf === '5m' ? 15000 : 30000;
   return withCache(key, ttl, async () => {
-    const info = BY_SYMBOL.get(symbol);
+    const info = instrumentOf(symbol);
     if (info?.binance) {
       try {
         return await binanceMarketData(symbol, tf, info);
@@ -503,7 +557,7 @@ async function getBinanceQuotes(symbols) {
     const out = {};
     const apply = (ticker) => {
       if (!ticker?.symbol) return;
-      const info = BY_SYMBOL.get(ticker.symbol) || {};
+      const info = instrumentOf(ticker.symbol) || {};
       const price = firstNum(ticker.lastPrice, 0);
       const change = firstNum(ticker.priceChange, 0);
       out[ticker.symbol] = {
@@ -578,7 +632,7 @@ async function getYahooQuotes(symbols) {
         const quoteTime = Math.floor(firstNum(stamps[lastValid], 0));
         const prevClose = firstNum(entry.previousClose, entry.chartPreviousClose, price);
         const change = price - prevClose;
-        const info = BY_SYMBOL.get(symbol) || {};
+        const info = instrumentOf(symbol) || {};
         out[symbol] = {
           symbol,
           name: info.name || symbol,
@@ -604,7 +658,7 @@ async function getYahooQuotes(symbols) {
         const result = await yahooChart(symbol, '5m', '1d');
         const candles = parseYahooCandles(result);
         if (!candles.length) return null;
-        const quote = buildYahooQuote(result.meta || {}, candles, BY_SYMBOL.get(symbol), symbol);
+        const quote = buildYahooQuote(result.meta || {}, candles, instrumentOf(symbol), symbol);
         return quote;
       } catch {
         return null;
@@ -619,8 +673,8 @@ async function getYahooQuotes(symbols) {
 
 async function getQuotes(symbols) {
   const unique = Array.from(new Set(symbols.filter(Boolean))).slice(0, 45);
-  const cryptoSymbols = unique.filter((s) => BY_SYMBOL.get(s)?.binance);
-  const yahooSymbols = unique.filter((s) => !BY_SYMBOL.get(s)?.binance);
+  const cryptoSymbols = unique.filter((s) => instrumentOf(s)?.binance);
+  const yahooSymbols = unique.filter((s) => !instrumentOf(s)?.binance);
   const [cryptoOut, yahooOut] = await Promise.all([
     getBinanceQuotes(cryptoSymbols).catch(() => ({})),
     getYahooQuotes(yahooSymbols).catch(() => ({})),
@@ -634,7 +688,7 @@ async function getQuotes(symbols) {
     for (const symbol of missingCrypto) {
       const quote = backup[binanceToYahoo(symbol)];
       if (quote) {
-        const info = BY_SYMBOL.get(symbol);
+        const info = instrumentOf(symbol);
         merged[symbol] = {
           ...quote,
           symbol,
@@ -706,97 +760,320 @@ function atrLast(candles, period = 14) {
   return slice.reduce((a, b) => a + b, 0) / slice.length;
 }
 
-function computeScreenerRow(data) {
-  const candles = data.candles;
-  const closes = candles.map((c) => c.close);
-  const last = candles[candles.length - 1];
-  const price = data.quote.price || last.close;
-  const ema20 = emaLast(closes, 20);
-  const ema50 = emaLast(closes, 50);
-  const ema20Series = emaSeriesValues(closes, 20);
-  const ema50Series = emaSeriesValues(closes, 50);
-  const rsi = rsiLast(closes, 14) ?? 50;
-  const atr = atrLast(candles, 14);
-  const lookback = closes.slice(-60);
+const SPARK_BATCH_SIZE = 20;
+const SCREENER_TTL_MS = 90000;
+
+/** Descarga cierres diarios (2 años) de Yahoo en lotes usando el endpoint spark. */
+async function fetchSparkBatch(pairs) {
+  const out = new Map();
+  if (!pairs.length) return out;
+  const url =
+    'https://query1.finance.yahoo.com/v8/finance/spark?symbols=' +
+    encodeURIComponent(pairs.map((p) => p.yahooSymbol).join(',')) +
+    '&range=2y&interval=1d&indicators=close';
+  try {
+    const data = await fetchJson(url, { headers: YF_HEADERS }, 12000);
+    for (const pair of pairs) {
+      const entry = data?.[pair.yahooSymbol];
+      const raw = Array.isArray(entry?.close) ? entry.close : [];
+      const closes = raw
+        .filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0)
+        .map(Number);
+      if (closes.length < 20) continue;
+      out.set(pair.rowSymbol, {
+        closes,
+        /* Ojo: chartPreviousClose es el cierre del inicio del rango (hace 2 años), no el de ayer. */
+        previousClose: firstPositive(entry.previousClose, closes.length > 1 ? closes[closes.length - 2] : 0),
+      });
+    }
+  } catch {
+    /* el lote falla: los símbolos se reintentan uno a uno */
+  }
+  return out;
+}
+
+/** Calcula una fila del screener a partir de cierres diarios. */
+function computeScreenerRow(input) {
+  const series = (Array.isArray(input.closes) ? input.closes : []).filter((v) => Number.isFinite(v) && v > 0);
+  if (series.length < 15) return null;
+  const lastClose = series[series.length - 1];
+  const price = Number.isFinite(input.price) && input.price > 0 ? input.price : lastClose;
+  const ema20 = emaLast(series, 20);
+  const ema50 = emaLast(series, 50);
+  const ema200 = emaLast(series, 200);
+  const rsi = rsiLast(series, 14) ?? 50;
+  const ema12 = emaLast(series, 12);
+  const ema26 = emaLast(series, 26);
+  const macdPct = ema12 != null && ema26 != null && price > 0 ? ((ema12 - ema26) / price) * 100 : 0;
+  let atrSum = 0;
+  let atrCount = 0;
+  for (let i = Math.max(1, series.length - 14); i < series.length; i += 1) {
+    atrSum += Math.abs(series[i] - series[i - 1]);
+    atrCount += 1;
+  }
+  const atr = atrCount ? atrSum / atrCount : price * 0.02;
+  const lookback = series.slice(-60);
   const hi = Math.max(...lookback);
   const lo = Math.min(...lookback);
   const position = hi > lo ? (price - lo) / (hi - lo) : 0.5;
-  const volumes = candles.slice(-21, -1).map((c) => c.volume).filter((v) => v > 0);
-  const avgVol = volumes.length ? volumes.reduce((a, b) => a + b, 0) / volumes.length : 0;
-  const relVol = avgVol > 0 ? last.volume / avgVol : 1;
+  const e20 = emaSeriesValues(series, 20);
+  const e20Now = e20[series.length - 1];
+  const e20Past = e20[series.length - 5];
+  const slope = e20Now != null && e20Past != null ? (e20Now > e20Past ? 1 : e20Now < e20Past ? -1 : 0) : 0;
+  const relVol = input.hasVolume && Number.isFinite(input.relVol) && input.relVol > 0 ? input.relVol : 0;
+  const changePercent = Number.isFinite(input.changePercent) ? input.changePercent : 0;
 
+  const bull = ema20 != null && ema50 != null && price > ema20 && ema20 > ema50;
+  const bear = ema20 != null && ema50 != null && price < ema20 && ema20 < ema50;
   let score = 50;
-  if (ema20 && ema50) {
-    if (price > ema20 && ema20 > ema50) score += 24;
-    else if (price < ema20 && ema20 < ema50) score -= 24;
-    else if (price > ema20) score += 9;
-    else score -= 9;
+  if (bull) score += 14;
+  else if (bear) score -= 14;
+  else if (ema20 != null) score += price > ema20 ? 5 : -5;
+  if (ema20 != null && ema50 != null && ema200 != null) {
+    if (ema50 > ema200) score += bull ? 6 : 2;
+    else score -= bear ? 6 : 2;
   }
-  const ema20Prev = ema20Series[ema20Series.length - 4];
-  if (ema20Series[ema20Series.length - 1] != null && ema20Prev != null) {
-    score += ema20Series[ema20Series.length - 1] > ema20Prev ? 7 : -7;
-  }
-  if (rsi >= 50 && rsi <= 70) score += 12;
-  else if (rsi > 70) score += 4;
-  else if (rsi >= 40) score -= 3;
+  score += slope > 0 ? 4 : slope < 0 ? -4 : 0;
+  if (rsi >= 55 && rsi <= 68) score += 10;
+  else if (rsi > 68 && rsi <= 75) score += 4;
+  else if (rsi > 75) score -= 4;
+  else if (rsi >= 50) score += 5;
+  else if (rsi >= 45) score -= 3;
+  else if (rsi >= 35) score -= 8;
   else if (rsi >= 30) score -= 10;
-  else score -= 15;
-  if (ema20 && price > ema20) score += 4;
-  if (ema50 && price > ema50) score += 4;
-  if (position > 0.7) score += 6;
-  else if (position < 0.3) score -= 6;
-  if (relVol > 1.25) score += data.quote.changePercent >= 0 ? 5 : -5;
+  else if (rsi >= 28) score -= 5;
+  score += macdPct > 0 ? 4 : -4;
+  if (position > 0.85) score += 2;
+  else if (position < 0.2) score -= 3;
+  if (relVol > 1.25) score += changePercent >= 0 ? 4 : -4;
   score = Math.max(2, Math.min(98, Math.round(score)));
 
   let signal = 'Neutral';
-  if (score >= 74) signal = 'Compra fuerte';
+  if (score >= 76) signal = 'Compra fuerte';
   else if (score >= 60) signal = 'Compra';
-  else if (score <= 26) signal = 'Venta fuerte';
+  else if (score <= 24) signal = 'Venta fuerte';
   else if (score <= 40) signal = 'Venta';
 
   let trend = 'Lateral';
-  if (ema20 && ema50) {
-    if (price > ema20 && ema20 > ema50) trend = 'Alcista';
-    else if (price < ema20 && ema20 < ema50) trend = 'Bajista';
+  if (bull) trend = 'Alcista';
+  else if (bear) trend = 'Bajista';
+
+  const reasons = [];
+  const extension = atr > 0 && ema20 != null ? (price - ema20) / atr : 0;
+  /* "Genial para comprar": tendencia alcista completa, impulso sano, sesión en verde y precio cerca de máximos. */
+  const greatBuy =
+    score >= 84 &&
+    trend === 'Alcista' &&
+    rsi >= 50 &&
+    rsi <= 66 &&
+    changePercent > 0 &&
+    changePercent < 5 &&
+    position >= 0.7 &&
+    (ema200 == null || ema50 == null || ema50 >= ema200) &&
+    extension <= 1.5;
+  if (greatBuy) {
+    reasons.push(
+      `Tendencia alcista: precio sobre la EMA 20 y EMA 20 sobre la EMA 50${ema200 != null && ema50 != null && ema50 >= ema200 ? ' y la EMA 200' : ''}.`,
+    );
+    reasons.push(`RSI(14) en ${rsi.toFixed(1)}: impulso sano, sin sobrecompra.`);
+    reasons.push(`Score técnico ${score}/100, MACD ${macdPct > 0 ? 'positivo' : 'mejorando'} y sesión en verde (${changePercent >= 0 ? '+' : ''}${changePercent.toFixed(2)} %).`);
+    reasons.push(`Cotiza en el ${Math.round(position * 100)} % de su rango de 60 días, cerca de máximos.`);
+    if (relVol > 1.2) reasons.push(`Volumen ${relVol.toFixed(2)}x la media de 20 días.`);
   }
 
   return {
-    symbol: data.symbol,
-    name: data.name,
-    category: data.category,
-    exchange: data.exchange,
+    symbol: input.symbol,
+    name: input.name,
+    category: input.category,
+    exchange: input.exchange,
     price,
-    changePercent: data.quote.changePercent || 0,
-    volume: data.quote.volume || last.volume || 0,
+    changePercent: Math.round(changePercent * 100) / 100,
+    volume: input.volume || 0,
     rsi: Math.round(rsi * 10) / 10,
     trend,
     signal,
     score,
+    greatBuy,
+    reasons,
     relVol: Math.round(relVol * 100) / 100,
     atr: Math.round(atr * 1e6) / 1e6 || price * 0.02,
     high: hi,
     low: lo,
-    spark: closes.slice(-40),
+    spark: series.slice(-40),
     updatedAt: Date.now(),
   };
 }
 
+function rowFromMarketData(data) {
+  const closes = data.candles.map((c) => c.close);
+  const last = data.candles[data.candles.length - 1];
+  const volumes = data.candles.slice(-21, -1).map((c) => c.volume).filter((v) => v > 0);
+  const avgVol = volumes.length ? volumes.reduce((a, b) => a + b, 0) / volumes.length : 0;
+  return computeScreenerRow({
+    symbol: data.symbol,
+    name: data.name,
+    category: data.category,
+    exchange: data.exchange,
+    closes,
+    price: data.quote.price,
+    changePercent: data.quote.changePercent || 0,
+    volume: data.quote.volume || last.volume || 0,
+    hasVolume: avgVol > 0 && last.volume > 0,
+    relVol: avgVol > 0 ? last.volume / avgVol : 0,
+  });
+}
+
+/** Escanea todo el mercado: catálogo (acciones, ETF, índices, divisas, materias primas) + cripto de Binance. */
 async function getScreener() {
-  return withCache('screener:all', 60000, async () => {
-    const rows = await mapLimit(SCREENER_SYMBOLS, 5, async (symbol) => {
+  return withCache('screener:full:v2', SCREENER_TTL_MS, async () => {
+    let binanceList = [];
+    try {
+      binanceList = await getBinanceUniverse();
+    } catch {
+      binanceList = [];
+    }
+    const universe = new Map();
+    for (const item of CATALOG) universe.set(item.symbol, item);
+    for (const item of binanceList) if (!universe.has(item.symbol)) universe.set(item.symbol, item);
+    const all = Array.from(universe.values());
+    const yahooEntries = [];
+    const binanceEntries = [];
+    for (const info of all) {
+      if (info.binance) binanceEntries.push(info);
+      else yahooEntries.push({ rowSymbol: info.symbol, yahooSymbol: info.symbol, info });
+    }
+
+    const rows = [];
+    const addRow = (row) => {
+      if (row) rows.push(row);
+    };
+
+    /* Cripto de Binance: velas diarias + ticker de 24 h (los 150 pares USDT con más volumen). */
+    let tickers = new Map();
+    try {
+      tickers = await getBinanceTickers();
+    } catch {
+      tickers = new Map();
+    }
+    const ranked = binanceEntries
+      .map((info) => ({ info, quoteVolume: Number(tickers.get(info.symbol)?.quoteVolume) || 0 }))
+      .filter(({ info }) => {
+        const ticker = tickers.get(info.symbol);
+        if (!ticker) return true;
+        const last = Number(ticker.lastPrice);
+        return !(Number.isFinite(last) && Math.abs(last - 1) < 0.03 && Math.abs(Number(ticker.priceChangePercent)) < 0.4);
+      })
+      .sort((a, b) => b.quoteVolume - a.quoteVolume)
+      .slice(0, 150);
+    const rankedSet = new Set(ranked.map((r) => r.info.symbol));
+    for (const info of binanceEntries) {
+      if (!rankedSet.has(info.symbol)) {
+        yahooEntries.push({ rowSymbol: info.symbol, yahooSymbol: binanceToYahoo(info.symbol), info });
+      }
+    }
+    await mapLimit(ranked, 12, async ({ info }) => {
       try {
-        const data = await getMarketData(symbol, '1D');
-        return computeScreenerRow(data);
+        const klines = await fetchJson(
+          `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(info.symbol)}&interval=1d&limit=220`,
+          {},
+          9000,
+        );
+        if (!Array.isArray(klines) || klines.length < 20) return null;
+        const closes = klines.map((k) => Number(k[4]));
+        const volumes = klines.map((k) => Number(k[5]));
+        const lastVol = volumes[volumes.length - 1];
+        const prevVols = volumes.slice(-21, -1).filter((v) => v > 0);
+        const avgVol = prevVols.length ? prevVols.reduce((a, b) => a + b, 0) / prevVols.length : 0;
+        const ticker = tickers.get(info.symbol);
+        return addRow(
+          computeScreenerRow({
+            symbol: info.symbol,
+            name: info.name,
+            category: 'crypto',
+            exchange: 'Binance',
+            closes,
+            price: Number(ticker?.lastPrice) || closes[closes.length - 1],
+            changePercent: Number(ticker?.priceChangePercent) || 0,
+            volume: Number(ticker?.volume) || lastVol || 0,
+            hasVolume: avgVol > 0 && lastVol > 0,
+            relVol: avgVol > 0 ? lastVol / avgVol : 0,
+          }),
+        );
       } catch {
         return null;
       }
     });
-    return rows.filter(Boolean);
+
+    /* Resto del mercado: Yahoo Finance en lotes de 20 símbolos. */
+    const batches = [];
+    for (let i = 0; i < yahooEntries.length; i += SPARK_BATCH_SIZE) {
+      batches.push(yahooEntries.slice(i, i + SPARK_BATCH_SIZE));
+    }
+    const sparkResults = new Map();
+    await mapLimit(batches, 6, async (batch) => {
+      const part = await fetchSparkBatch(batch);
+      for (const [symbol, value] of part) sparkResults.set(symbol, value);
+      return null;
+    });
+    const missing = [];
+    for (const entry of yahooEntries) {
+      const hit = sparkResults.get(entry.rowSymbol);
+      if (hit) {
+        const prevClose = hit.previousClose;
+        const last = hit.closes[hit.closes.length - 1];
+        addRow(
+          computeScreenerRow({
+            symbol: entry.info.symbol,
+            name: entry.info.name,
+            category: entry.info.category,
+            exchange: entry.info.exchange,
+            closes: hit.closes,
+            price: last,
+            changePercent: prevClose > 0 ? (last / prevClose - 1) * 100 : 0,
+          }),
+        );
+      } else {
+        missing.push(entry);
+      }
+    }
+    /* Los que Yahoo no devolvió en lote se piden uno a uno, con límite para no saturar. */
+    const retry = missing.slice(0, 150);
+    await mapLimit(retry, 8, async (entry) => {
+      try {
+        if (entry.info.binance) {
+          const data = await getMarketData(entry.info.symbol, '1D', { fresh: true });
+          return addRow(rowFromMarketData(data));
+        }
+        const result = await yahooChart(entry.info.symbol, '1d', '2y');
+        const candles = parseYahooCandles(result);
+        if (candles.length < 20) return null;
+        const closes = candles.map((c) => c.close);
+        const meta = result.meta || {};
+        const prevClose = firstPositive(meta.previousClose, closes[closes.length - 2], 0);
+        const last = closes[closes.length - 1];
+        return addRow(
+          computeScreenerRow({
+            symbol: entry.info.symbol,
+            name: entry.info.name,
+            category: entry.info.category,
+            exchange: entry.info.exchange,
+            closes,
+            price: firstPositive(meta.regularMarketPrice, last),
+            changePercent: prevClose > 0 ? (last / prevClose - 1) * 100 : 0,
+          }),
+        );
+      } catch {
+        return null;
+      }
+    });
+
+    return { rows, updatedAt: Date.now(), total: rows.length };
   });
 }
 
+
 async function getIdeas() {
-  const rows = await getScreener();
+  const { rows } = await getScreener();
   if (!rows.length) return [];
   // Mix the strongest long and short setups so the ideas feed shows both sides.
   const longs = rows.filter((r) => r.score >= 50).sort((a, b) => b.score - a.score);
@@ -947,7 +1224,7 @@ function parseRss(xml, tagSymbol) {
 
 function newsFeedSymbol(symbol) {
   if (symbol === 'MARKET') return 'SPY,QQQ,AAPL,NVDA,MSFT,BTC-USD';
-  const info = BY_SYMBOL.get(symbol);
+  const info = instrumentOf(symbol);
   if (info?.binance) return binanceToYahoo(symbol);
   return symbol;
 }
@@ -1061,7 +1338,9 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
       `- **Análisis técnico:** tendencia, momento, volumen y voltaje de señales.\n` +
       `- **Niveles clave:** soportes y resistencias calculados con swings reales.\n` +
       `- **Escenarios:** zonas de entrada, invalidación y objetivos según el ATR.\n` +
-      `- **Noticias:** titulares recientes del activo y su lectura.\n\n` +
+      `- **Noticias:** titulares recientes del activo y su lectura.\n` +
+      `- **Mercado completo:** «¿Cuáles son las mejores oportunidades para comprar ahora?» escanea todo el mercado.\n` +
+      `- **Tu portafolio:** «¿Cómo va mi cartera?» revisa tus posiciones virtuales, P/L y concentración.\n\n` +
       `Prueba con «Hazme un análisis técnico» o «¿Qué nivel vigilo?».` +
       disclaimer
     );
@@ -1078,6 +1357,103 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
     return (
       `Estos son los titulares más recientes de **${name} (${sym})**:\n\n${bullets}\n\n` +
       `**Lectura de Pulse:** las noticias no cambian por sí solas la estructura técnica. Con el precio en ${priceText(price)} (${pctText(change)} en la sesión), mi sesgo sigue siendo **${bias}**. Vigila si algún titular coincide con una ruptura de ${priceText(r1)} o una pérdida de ${priceText(s1)}; ahí es donde el mercado suele confirmar la narrativa.` +
+      disclaimer
+    );
+  }
+
+  if (has(['portafolio', 'cartera', 'mis posiciones', 'mis acciones', 'mis inversiones'])) {
+    const pf = c.portfolio;
+    if (!pf || !Array.isArray(pf.positions)) {
+      return (
+        `### Tu portafolio virtual\n\n` +
+        `No recibo datos de tu cartera en esta consulta. Abre la vista **Portafolio** y vuelve a preguntarme; allí llevo el efectivo, las posiciones y el P/L con dinero ficticio.\n\n` +
+        `Consejo general: limita cada posición al 10-20 % de la cartera y define el stop antes de comprar.` +
+        disclaimer
+      );
+    }
+    const equity = Number(pf.equity) || 0;
+    const cash = Number(pf.cash) || 0;
+    const pnl = Number(pf.pnl) || 0;
+    const pnlPct = Number(pf.pnlPct) || 0;
+    const positions = pf.positions
+      .filter((p) => Number(p.qty) > 0)
+      .sort((a, b) => (Number(b.value) || 0) - (Number(a.value) || 0));
+    if (!positions.length) {
+      return (
+        `### Tu portafolio virtual\n\n` +
+        `Tienes **${priceText(cash)}** en efectivo y ninguna posición abierta. Cuando compres en la vista Portafolio te diré cómo va cada posición, el P/L y la concentración.\n\n` +
+        `Mientras tanto, pregunta por «las mejores oportunidades para comprar ahora» y te enseño lo que destaca el screener de todo el mercado.` +
+        disclaimer
+      );
+    }
+    const list = positions
+      .map(
+        (p) =>
+          `- **${p.name || p.symbol} (${p.symbol})**: ${nf(p.qty, Number(p.qty) < 1 ? 6 : 2)} uds · medio ${priceText(p.avgPrice)} · actual ${priceText(p.price)} · valor ${priceText(p.value)} · ${Number(p.pnl) >= 0 ? '+' : ''}${nf(p.pnl, 2)} (${pctText(p.pnlPct)})`,
+      )
+      .join('\n');
+    const best = [...positions].sort((a, b) => (Number(b.pnlPct) || 0) - (Number(a.pnlPct) || 0));
+    const worst = best[best.length - 1];
+    const top = positions[0];
+    const concentration =
+      equity > 0 && top.value / equity > 0.35
+        ? `**Concentración:** ${top.symbol} pesa un ${nf((top.value / equity) * 100, 0)} % de la cartera. Es alta; plantea recortar o diversificar.`
+        : equity > 0
+          ? `**Concentración:** la mayor posición (${top.symbol}) pesa un ${nf((top.value / equity) * 100, 0)} % de la cartera; el reparto es razonable.`
+          : '';
+    const cashPct = equity > 0 ? (cash / equity) * 100 : 0;
+    return (
+      `### Tu portafolio virtual\n\n` +
+      `**Patrimonio total:** ${priceText(equity)} · **Efectivo:** ${priceText(cash)} (${nf(cashPct, 1)} %) · **P/L total:** ${pnl >= 0 ? '+' : ''}${nf(pnl, 2)} (${pctText(pnlPct)}).\n\n` +
+      `**Posiciones:**\n${list}\n\n` +
+      `**Lectura:** ${best.length === 1 ? `tu única posición es **${best[0].symbol}** (${pctText(best[0].pnlPct)})` : `tu mejor posición es **${best[0].symbol}** (${pctText(best[0].pnlPct)}) y la más débil **${worst.symbol}** (${pctText(worst.pnlPct)})`}. ${concentration}\n\n` +
+      `**Sugerencia:** revisa si las posiciones perdedoras rompieron su soporte y si las ganadoras siguen sobre su EMA 20. ${cashPct > 60 ? 'Tienes mucha liquidez: puedes esperar una mejor entrada.' : cashPct < 5 ? 'Estás casi totalmente invertido: cuidado con la falta de liquidez para aprovechar caídas.' : 'Mantienes un colchón de liquidez equilibrado.'}` +
+      `\n\n*Cartera con dinero ficticio. No es asesoramiento financiero.*`
+    );
+  }
+
+  if (has(['oportunidad', 'oportunidades', 'mejores compras', 'mejor activo', 'que compro', 'comprar ahora', 'donde invertir', 'screener', 'panorama', 'mercado'])) {
+    const m = c.market;
+    if (!m) {
+      return (
+        `### Oportunidades del mercado\n\n` +
+        `No pude leer el escaneo completo del mercado ahora mismo. Puedes abrir la pestaña **Screener** del terminal para ver el análisis de todos los activos.` +
+        disclaimer
+      );
+    }
+    const catLabel = {
+      crypto: 'Cripto',
+      stock: 'Acciones',
+      etf: 'ETF',
+      index: 'Índices',
+      forex: 'Divisas',
+      commodity: 'Materias primas',
+    };
+    const buys = Array.isArray(m.mejores_compras) ? m.mejores_compras : [];
+    const buysBlock = buys.length
+      ? buys
+          .slice(0, 5)
+          .map(
+            (row, index) =>
+              `${index + 1}. **${row.name} (${row.symbol})** — ${priceText(row.precio)} (${pctText(row.var_pct)}) · score ${row.score}/100 · RSI ${nf(row.rsi, 1)}` +
+              (row.motivos && row.motivos[0] ? `\n   - ${row.motivos[0]}` : ''),
+          )
+          .join('\n')
+      : 'Ninguno cumple ahora todos los filtros de compra fuerte (tendencia alcista, RSI sano, precio cerca de la EMA 20 y sin sobrecompra).';
+    const movers =
+      `- **Suben más:** ${(m.suben_mas || []).map((r) => `${r.symbol} ${pctText(r.var_pct)}`).join(' · ') || '—'}\n` +
+      `- **Bajan más:** ${(m.bajan_mas || []).map((r) => `${r.symbol} ${pctText(r.var_pct)}`).join(' · ') || '—'}`;
+    const catLine = Object.entries(m.categorias || {})
+      .map(([key, value]) => `${catLabel[key] || key}: ${value.suben} de ${value.activos} en verde (media ${pctText(value.var_media)})`)
+      .join(' · ');
+    return (
+      `### Oportunidades del mercado · Pulso AI\n\n` +
+      `Escaneé **${m.activos_analizados}** activos (acciones, ETF, cripto, índices, divisas y materias primas).\n\n` +
+      `**Mejores compras ahora:**\n${buysBlock}\n\n` +
+      `**Señales del screener:** ${m.compras_fuertes} compras fuertes · ${m.compras} compras · ${m.ventas} ventas · ${m.ventas_fuertes} ventas fuertes.\n\n` +
+      `${movers}\n\n` +
+      `**Por categoría:** ${catLine}.\n\n` +
+      `**Cómo usarlo:** una compra fuerte no es una orden. Entra por tramos, coloca el stop según el ATR y evita concentrar la cartera en un solo activo.` +
       disclaimer
     );
   }
@@ -1239,6 +1615,12 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
   const signals = Array.isArray(c.signals) && c.signals.length
     ? c.signals.map((s) => `- ${s}`).join('\n')
     : `- ${rsiLine}\n- ${macdLine || 'MACD sin datos suficientes.'}`;
+  const verdict =
+    Number(c.score) >= 60
+      ? 'sesgo comprador: solo entra con confirmación y stop definido'
+      : Number(c.score) <= 40
+        ? 'sesgo vendedor: mejor esperar o reducir riesgo'
+        : 'sin ventaja clara: espera una ruptura con volumen';
   return (
     `### Análisis técnico · ${name} (${sym}) · ${tf}\n\n` +
     `**Precio:** ${priceText(price)} ${c.currency || ''} · **Sesión:** ${pctText(change)} · **Sesgo:** ${bias} · **Score:** ${c.score ?? 50}/100 (${c.rating || 'Neutral'})\n\n` +
@@ -1249,6 +1631,7 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
     `- **Sesgo base (${bias.toLowerCase()}):** ${bias === 'Alcista' ? `continuación mientras el precio cierre sobre ${priceText(s1)}; siguiente objetivo ${priceText(r1)} y luego ${priceText(r2)}.` : bias === 'Bajista' ? `continuación mientras el precio cierre bajo ${priceText(r1)}; siguientes zonas ${priceText(s1)} y ${priceText(s2)}.` : `rango entre ${priceText(s1)} y ${priceText(r1)}; esperar ruptura con volumen.`}\n` +
     `- **Invalidación:** ${bias === 'Alcista' ? `cierre bajo ${priceText(s1)}` : bias === 'Bajista' ? `cierre sobre ${priceText(r1)}` : `cierre fuera del rango ${priceText(s1)} – ${priceText(r1)}`}.\n` +
     `- **Riesgo:** ATR(14) ${priceText(atr)} (${nf(atrPct, 2)} %). Un stop razonable debe respetar al menos ese ruido.\n\n` +
+    `**Veredicto:** ${verdict}.\n\n` +
     `**En una frase:** ${c.summary || `${name} muestra un sesgo ${bias.toLowerCase()} en ${tf}; la confirmación depende de ${priceText(bias === 'Bajista' ? s1 : r1)} con volumen.`}` +
     disclaimer
   );
@@ -1267,13 +1650,18 @@ function pulseUserPrompt(context, news) {
 
 const CHAT_SYSTEM_PROMPT =
   'Eres Pulse AI, el asistente de análisis de mercados integrado en la app Pulso. ' +
-  'Responde siempre en español, en markdown claro y conciso (máximo 320 palabras). ' +
-  'Usa exclusivamente los datos del contexto técnico y los titulares proporcionados; si faltan datos, dilo. ' +
-  'Explica tendencia, momento, niveles clave y un escenario condicional con invalidación. ' +
-  'Si el contexto incluye "signal" (señal estructurada de la regla técnica de Pulso AI: COMPRAR, VENDER o ESPERAR, con confianza y plan), ' +
+  'Responde siempre en español, en markdown claro y directo (máximo 380 palabras). ' +
+  'Trabaja SOLO con los datos del contexto: "contexto técnico" (indicadores, niveles y señal), ' +
+  '"market" (escaneo de todo el mercado: mejores_compras, suben_mas, bajan_mas, categorias) y ' +
+  '"portfolio" (cartera simulada: efectivo, posiciones, P/L). Si faltan datos, dilo. ' +
+  'Estructura la respuesta con: 1) veredicto en una frase, 2) 2-4 argumentos con cifras concretas del contexto, ' +
+  '3) niveles o plan condicional (entrada, invalidación y objetivo si hay datos), 4) un riesgo principal. ' +
+  'Si el contexto incluye "signal" (regla técnica de Pulso AI: COMPRAR, VENDER o ESPERAR, con confianza y plan), ' +
   'respétala: si tu lectura la contradice, explica por qué y limita la confianza al 60 %. ' +
+  'Si preguntan por oportunidades, usa "market.mejores_compras" y explica por qué destacan; si está vacío, dilo. ' +
+  'Si preguntan por su cartera, usa "portfolio" y comenta concentración, ganadores y perdedores. ' +
   'No prometas rentabilidad ni des consejos de inversión personalizados. Incluye una línea final de descargo. ' +
-  'No inventes precios, noticias ni indicadores.';
+  'No inventes precios, noticias, indicadores ni activos.';
 
 function marketProfile(data) {
   return data?.category === 'crypto' ? 'crypto' : 'equity';
@@ -1397,8 +1785,19 @@ app.get('/api/search', async (req, res) => {
     const haystack = normalizeText(`${item.symbol} ${item.name} ${displaySpec(item.symbol)}`);
     return haystack.includes(needle);
   })
-    .slice(0, 12)
+    .sort((a, b) => Number(normalizeText(b.symbol).startsWith(needle)) - Number(normalizeText(a.symbol).startsWith(needle)))
+    .slice(0, 14)
     .map(localToResult);
+  let binanceMatches = [];
+  try {
+    const extra = await getBinanceUniverse();
+    binanceMatches = extra
+      .filter((item) => normalizeText(item.symbol).includes(needle))
+      .slice(0, 6)
+      .map(localToResult);
+  } catch {
+    binanceMatches = [];
+  }
 
   let remote = [];
   try {
@@ -1430,6 +1829,11 @@ app.get('/api/search', async (req, res) => {
   }
   const seen = new Set(local.map((r) => r.symbol));
   const merged = [...local];
+  for (const item of binanceMatches) {
+    if (seen.has(item.symbol)) continue;
+    seen.add(item.symbol);
+    merged.push(item);
+  }
   for (const item of remote) {
     if (seen.has(item.symbol)) continue;
     seen.add(item.symbol);
@@ -1451,10 +1855,37 @@ app.get('/api/news', async (req, res) => {
 
 app.get('/api/screener', async (req, res) => {
   try {
-    const rows = await getScreener();
-    res.json({ rows, updatedAt: Date.now() });
+    const data = await getScreener();
+    res.json(data);
   } catch (error) {
     res.status(502).json({ error: error?.message || 'No se pudo calcular el screener', rows: [] });
+  }
+});
+
+/** Activos que ahora mismo destacan para comprar (los usa el aviso automático). */
+app.get('/api/opportunities', async (req, res) => {
+  try {
+    const data = await getScreener();
+    const greatBuys = data.rows
+      .filter((row) => row.greatBuy)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 12)
+      .map((row) => ({
+        symbol: row.symbol,
+        name: row.name,
+        category: row.category,
+        price: row.price,
+        changePercent: row.changePercent,
+        rsi: row.rsi,
+        trend: row.trend,
+        signal: row.signal,
+        score: row.score,
+        reasons: row.reasons,
+        updatedAt: row.updatedAt,
+      }));
+    res.json({ greatBuys, total: data.total, updatedAt: data.updatedAt });
+  } catch (error) {
+    res.status(502).json({ error: error?.message || 'No se pudieron buscar oportunidades', greatBuys: [] });
   }
 });
 
@@ -1469,9 +1900,76 @@ app.get('/api/ideas', async (req, res) => {
 
 app.post('/api/pulse', async (req, res) => {
   try {
-    const { question = '', context = {}, history = [], symbol = context?.symbol || 'MARKET' } = req.body || {};
+    const {
+      question = '',
+      context = {},
+      history = [],
+      symbol = context?.symbol || 'MARKET',
+      portfolio = null,
+    } = req.body || {};
     const normalized = normalizeText(question);
     const provider = configuredProvider();
+
+    /* Contexto ampliado: cartera simulada + escaneo de todo el mercado cuando la pregunta lo pide. */
+    const richContext = { ...(context && typeof context === 'object' ? context : {}) };
+    if (portfolio && typeof portfolio === 'object' && Array.isArray(portfolio.positions)) {
+      richContext.portfolio = portfolio;
+    }
+    const wantsMarket =
+      /mercado|oportunidad|mejores compras|mejor activo|comprar ahora|que compro|donde invertir|screener|panorama|bolsa/.test(
+        normalized,
+      );
+    if (wantsMarket) {
+      try {
+        const screener = await getScreener();
+        const rows = screener.rows || [];
+        const slim = (row) => ({
+          symbol: row.symbol,
+          name: row.name,
+          categoria: row.category,
+          precio: row.price,
+          var_pct: row.changePercent,
+          rsi: row.rsi,
+          tendencia: row.trend,
+          senal: row.signal,
+          score: row.score,
+          motivos: row.reasons || [],
+        });
+        const byCategory = {};
+        for (const row of rows) {
+          const bucket = byCategory[row.category] || (byCategory[row.category] = { activos: 0, suben: 0, sumaVar: 0 });
+          bucket.activos += 1;
+          bucket.sumaVar += Number(row.changePercent) || 0;
+          if (row.changePercent > 0) bucket.suben += 1;
+        }
+        richContext.market = {
+          activos_analizados: rows.length,
+          mejores_compras: rows
+            .filter((row) => row.greatBuy)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 8)
+            .map(slim),
+          compras_fuertes: rows.filter((row) => row.signal === 'Compra fuerte').length,
+          compras: rows.filter((row) => row.signal === 'Compra').length,
+          ventas: rows.filter((row) => row.signal === 'Venta').length,
+          ventas_fuertes: rows.filter((row) => row.signal === 'Venta fuerte').length,
+          suben_mas: [...rows].sort((a, b) => b.changePercent - a.changePercent).slice(0, 4).map(slim),
+          bajan_mas: [...rows].sort((a, b) => a.changePercent - b.changePercent).slice(0, 4).map(slim),
+          categorias: Object.fromEntries(
+            Object.entries(byCategory).map(([key, value]) => [
+              key,
+              {
+                activos: value.activos,
+                suben: value.suben,
+                var_media: Math.round((value.sumaVar / value.activos) * 100) / 100,
+              },
+            ]),
+          ),
+        };
+      } catch {
+        /* sin screener: responde con el contexto técnico */
+      }
+    }
     const wantsNews = /noticia|titular|news|prensa|ultima hora|mercado/.test(normalized) || Boolean(provider);
     let news = [];
     if (wantsNews) {
@@ -1490,7 +1988,7 @@ app.post('/api/pulse', async (req, res) => {
       try {
         const out = await callChatProvider(provider, {
           system: CHAT_SYSTEM_PROMPT,
-          user: `${pulseUserPrompt(context, news)}\n\nPregunta del usuario: ${question || 'Haz un análisis técnico completo.'}`,
+          user: `${pulseUserPrompt(richContext, news)}\n\nPregunta del usuario: ${question || 'Haz un análisis técnico completo.'}`,
           history,
         });
         if (out?.text) {
@@ -1503,7 +2001,7 @@ app.post('/api/pulse', async (req, res) => {
       }
     }
     if (!answer) {
-      answer = buildLocalPulse({ question, context, news });
+      answer = buildLocalPulse({ question, context: richContext, news });
       source = 'local';
       model = null;
     }
@@ -1639,4 +2137,8 @@ app.listen(PORT, '127.0.0.1', () => {
   console.log(
     `[pulso] Pulse AI: ${providerInfo ? `${AI_LABELS[providerInfo.kind] || providerInfo.kind} (${providerInfo.model})` : 'motor local'}`,
   );
+  /* Precalienta el escaneo de todo el mercado para que la primera consulta sea rápida. */
+  setTimeout(() => {
+    getScreener().catch(() => {});
+  }, 1200);
 });

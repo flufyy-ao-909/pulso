@@ -272,7 +272,7 @@ export default function HomeScreen({
     const list = [...rows];
     if (moverTab === 'gainers') list.sort((a, b) => b.changePercent - a.changePercent);
     else if (moverTab === 'losers') list.sort((a, b) => a.changePercent - b.changePercent);
-    else list.sort((a, b) => b.relVol - a.relVol);
+    else list.sort((a, b) => b.relVol - a.relVol || Math.abs(b.changePercent) - Math.abs(a.changePercent));
     return list.slice(0, 6);
   }, [rows, moverTab]);
 
@@ -444,7 +444,7 @@ export default function HomeScreen({
                 <div className="home-card-title">
                   <Flame size={15} />
                   <h2>Mercado ahora</h2>
-                  {moverTab === 'active' ? <span>mayor volumen relativo</span> : null}
+                  {moverTab === 'active' ? <span>más movidos del mercado</span> : null}
                 </div>
                 <div className="home-tabs" role="tablist" aria-label="Filtrar movimientos del mercado">
                   {MOVER_TABS.map((tab) => (

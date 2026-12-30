@@ -144,6 +144,71 @@ export interface ScreenerRow {
   low: number;
   spark: number[];
   updatedAt: number;
+  /** True cuando el activo cumple todos los filtros de compra fuerte. */
+  greatBuy?: boolean;
+  reasons?: string[];
+}
+
+export interface PortfolioPosition {
+  symbol: string;
+  name: string;
+  qty: number;
+  avgPrice: number;
+  openedAt: number;
+}
+
+export interface PortfolioTrade {
+  id: string;
+  symbol: string;
+  name: string;
+  side: 'buy' | 'sell';
+  qty: number;
+  price: number;
+  total: number;
+  /** Beneficio o pérdida realizada (solo en ventas). */
+  pnl?: number;
+  at: number;
+}
+
+export interface PortfolioState {
+  cash: number;
+  initialCash: number;
+  positions: PortfolioPosition[];
+  trades: PortfolioTrade[];
+}
+
+export interface PortfolioContext {
+  cash: number;
+  initialCash: number;
+  equity: number;
+  invested: number;
+  pnl: number;
+  pnlPct: number;
+  positions: Array<{
+    symbol: string;
+    name: string;
+    qty: number;
+    avgPrice: number;
+    price: number;
+    value: number;
+    pnl: number;
+    pnlPct: number;
+    weight: number;
+  }>;
+}
+
+export interface BuyOpportunity {
+  symbol: string;
+  name: string;
+  category: Category;
+  price: number;
+  changePercent: number;
+  rsi: number;
+  trend: string;
+  signal: string;
+  score: number;
+  reasons: string[];
+  updatedAt: number;
 }
 
 export interface Idea {

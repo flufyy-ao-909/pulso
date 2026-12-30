@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Star,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
@@ -31,8 +32,8 @@ interface ScreenerPanelProps {
   activeSymbol: string;
 }
 
-type SortKey = 'symbol' | 'price' | 'changePercent' | 'trend' | 'rsi' | 'relVol' | 'score';
-type SignalFilter = 'all' | 'buy' | 'neutral' | 'sell';
+type SortKey = 'symbol' | 'price' | 'changePercent' | 'trend' | 'rsi' | 'relVol' | 'signal' | 'score';
+type SignalFilter = 'all' | 'great' | 'buy' | 'neutral' | 'sell';
 
 function signalClass(signal: string): string {
   switch (signal) {
@@ -51,10 +52,12 @@ function signalClass(signal: string): string {
 
 const SIGNAL_FILTERS: Array<{ id: SignalFilter; label: string }> = [
   { id: 'all', label: 'Todas' },
+  { id: 'great', label: 'Oportunidad' },
   { id: 'buy', label: 'Compra' },
   { id: 'neutral', label: 'Neutral' },
   { id: 'sell', label: 'Venta' },
 ];
+const AUTO_REFRESH_MS = 60000;
 
 export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol }: ScreenerPanelProps) {
   const [rows, setRows] = useState<ScreenerRow[]>([]);
@@ -67,12 +70,14 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
   const [sortKey, setSortKey] = useState<SortKey>('score');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const requestRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const load = useCallback(async () => {
+  /** silent=true refresca en segundo plano sin tapar la tabla. */
+  const load = useCallback(async (silent = false) => {
     const requestId = requestRef.current + 1;
     requestRef.current = requestId;
-    setLoading(true);
-    setError(null);
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const response = await fetch('/api/screener');
       const data = await response.json().catch(() => ({}));
@@ -80,17 +85,25 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
       if (!response.ok) throw new Error(data?.error || 'No se pudo calcular el screener');
       setRows(Array.isArray(data.rows) ? data.rows : []);
       setUpdatedAt(data.updatedAt ?? Date.now());
+      setError(null);
     } catch (err) {
       if (requestRef.current !== requestId) return;
-      setError(err instanceof Error ? err.message : 'No se pudo calcular el screener');
+      if (!silent) setError(err instanceof Error ? err.message : 'No se pudo calcular el screener');
     } finally {
       if (requestRef.current === requestId) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
+    /* El screener se recalcula solo cada minuto para que los precios no queden viejos. */
+    const timer = window.setInterval(() => {
+      if (mountedRef.current && !document.hidden) void load(true);
+    }, AUTO_REFRESH_MS);
     return () => {
+      mountedRef.current = false;
+      window.clearInterval(timer);
       requestRef.current += 1;
     };
   }, [load]);
@@ -107,8 +120,9 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
     const q = query.trim().toLowerCase();
     const list = rows.filter((row) => {
       if (category !== 'all' && row.category !== category) return false;
-      if (signalFilter === 'buy' && !row.signal.includes('Compra')) return false;
-      if (signalFilter === 'sell' && !row.signal.includes('Venta')) return false;
+      if (signalFilter === 'great' && !row.greatBuy) return false;
+      if (signalFilter === 'buy' && row.signal !== 'Compra' && row.signal !== 'Compra fuerte') return false;
+      if (signalFilter === 'sell' && row.signal !== 'Venta' && row.signal !== 'Venta fuerte') return false;
       if (signalFilter === 'neutral' && row.signal !== 'Neutral') return false;
       if (q && !`${row.symbol} ${row.name} ${shortSymbol(row.symbol)}`.toLowerCase().includes(q)) return false;
       return true;
@@ -117,11 +131,15 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
     return [...list].sort((a, b) => {
       if (sortKey === 'symbol') return a.symbol.localeCompare(b.symbol) * dir;
       if (sortKey === 'trend') return a.trend.localeCompare(b.trend) * dir;
-      const av = sortKey === 'score' && a.signal === b.signal ? a[sortKey] : a[sortKey];
-      const bv = sortKey === 'score' && a.signal === b.signal ? b[sortKey] : b[sortKey];
-      return ((av as number) - (bv as number)) * dir;
+      if (sortKey === 'signal') {
+        const rank = (row: ScreenerRow) => (row.greatBuy ? 2 : row.signal === 'Compra fuerte' ? 1.5 : row.signal === 'Compra' ? 1 : row.signal === 'Neutral' ? 0 : row.signal === 'Venta' ? -1 : -1.5);
+        return (rank(a) - rank(b) || a.score - b.score) * dir;
+      }
+      return (Number(a[sortKey]) - Number(b[sortKey])) * dir;
     });
   }, [rows, category, signalFilter, query, sortKey, sortDir]);
+
+  const greatCount = useMemo(() => rows.filter((row) => row.greatBuy).length, [rows]);
 
   const SortHead = ({ label, col, align = 'left' }: { label: string; col: SortKey; align?: 'left' | 'right' }) => (
     <button
@@ -192,6 +210,11 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
                 ? `${filtered.length} de ${rows.length} activos · ${formatRelativeTime(new Date(updatedAt).toISOString())}`
                 : `${filtered.length} activos`}
           </span>
+          {greatCount > 0 ? (
+            <span className="scr-great-chip" title="Estos activos cumplen todos los filtros de compra fuerte. Si los avisos están encendidos, recibirás una notificación.">
+              <Star size={12} /> {greatCount} para comprar
+            </span>
+          ) : null}
           <button type="button" className="btn ghost sm" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={13} className={loading ? 'spin' : ''} /> Actualizar
           </button>
@@ -213,8 +236,8 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
         {loading && !rows.length ? (
           <div className="panel-state">
             <Loader2 size={22} className="spin" />
-            <strong>Calculando señales técnicas…</strong>
-            <span>Estamos leyendo velas diarias de 41 activos. Suele tardar unos segundos.</span>
+            <strong>Calculando señales de todo el mercado…</strong>
+            <span>Estamos leyendo velas diarias de acciones, ETF, cripto, índices, divisas y materias primas. Suele tardar unos segundos.</span>
           </div>
         ) : null}
 
@@ -242,7 +265,7 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
                     <SortHead label="Vol. rel." col="relVol" align="right" />
                   </th>
                   <th>
-                    <SortHead label="Señal" col="score" />
+                    <SortHead label="Señal" col="signal" />
                   </th>
                   <th className="num">
                     <SortHead label="Score" col="score" align="right" />
@@ -270,7 +293,10 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
                             {symbolInitials(row.symbol)}
                           </span>
                           <div>
-                            <strong>{shortSymbol(row.symbol)}</strong>
+                            <strong>
+                              {row.greatBuy ? <Star size={11} className="scr-great-star" aria-label="Oportunidad de compra" /> : null}
+                              {shortSymbol(row.symbol)}
+                            </strong>
                             <span>{row.name}</span>
                           </div>
                         </div>
@@ -297,9 +323,15 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
                       >
                         {row.rsi.toFixed(1)}
                       </td>
-                      <td className="num mono">{row.relVol.toFixed(2)}x</td>
+                      <td className="num mono">{row.relVol > 0 ? `${row.relVol.toFixed(2)}x` : '—'}</td>
                       <td>
-                        <span className={cn('signal-pill', signalClass(row.signal))}>{row.signal}</span>
+                        <span
+                          className={cn('signal-pill', signalClass(row.signal), row.greatBuy && 'great')}
+                          title={row.greatBuy && row.reasons?.length ? row.reasons.join(' ') : undefined}
+                        >
+                          {row.greatBuy ? <Star size={11} /> : null}
+                          {row.signal}
+                        </span>
                       </td>
                       <td className="num">
                         <span className="score-cell">

@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Bell,
+  BellOff,
+  Briefcase,
   CandlestickChart,
   ChevronDown,
   Download,
@@ -18,9 +21,12 @@ import { cn } from '../lib/format';
 import { AI_SOURCE_LABELS, type AiSource } from '../types';
 
 interface TopBarProps {
-  view: 'home' | 'terminal';
+  view: 'home' | 'terminal' | 'portfolio';
   onHome: () => void;
   onTerminal: () => void;
+  onPortfolio: () => void;
+  buyAlerts: boolean;
+  onToggleBuyAlerts: () => void;
   onOpenSearch: () => void;
   onOpenSettings: () => void;
   onOpenPulse: () => void;
@@ -37,6 +43,9 @@ export default function TopBar({
   view,
   onHome,
   onTerminal,
+  onPortfolio,
+  buyAlerts,
+  onToggleBuyAlerts,
   onOpenSearch,
   onOpenSettings,
   onOpenPulse,
@@ -102,6 +111,16 @@ export default function TopBar({
           <CandlestickChart size={15} />
           <span className="top-nav-label">Terminal</span>
         </button>
+        <button
+          type="button"
+          className={cn('top-nav-btn', view === 'portfolio' && 'active')}
+          onClick={onPortfolio}
+          title="Portafolio de práctica con dinero ficticio"
+          aria-current={view === 'portfolio' ? 'page' : undefined}
+        >
+          <Briefcase size={15} />
+          <span className="top-nav-label">Portafolio</span>
+        </button>
       </nav>
 
       <button type="button" className="search-trigger" onClick={onOpenSearch}>
@@ -111,6 +130,19 @@ export default function TopBar({
       </button>
 
       <div className="topbar-right">
+        <button
+          type="button"
+          className={cn('top-btn icon-only buy-alert-btn', buyAlerts && 'active')}
+          onClick={onToggleBuyAlerts}
+          title={
+            buyAlerts
+              ? 'Avisos de compra activados: te avisaré cuando un activo destaque para comprar'
+              : 'Avisos de compra desactivados'
+          }
+          aria-pressed={buyAlerts}
+        >
+          {buyAlerts ? <Bell size={16} /> : <BellOff size={16} />}
+        </button>
         <button type="button" className="pulse-pill" onClick={onOpenPulse} title="Abrir Pulse AI">
           <Sparkles size={15} />
           <span>Pulse AI</span>

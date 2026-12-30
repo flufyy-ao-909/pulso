@@ -8,7 +8,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import type { AiSource, PulseContext, PulseMessage, PulseSignal, Timeframe } from '../types';
+import type { AiSource, PortfolioContext, PulseContext, PulseMessage, PulseSignal, Timeframe } from '../types';
 import { AI_SOURCE_LABELS } from '../types';
 import type { MarketAnalysis } from '../lib/analysis';
 import { buildBriefMessage } from '../lib/analysis';
@@ -30,6 +30,8 @@ interface PulsePanelProps {
   timeframe: Timeframe;
   loading: boolean;
   aiMode: AiSource | null;
+  /** Cartera simulada para que Pulse AI pueda revisarla. */
+  portfolio?: PortfolioContext | null;
   request: PulseRequest | null;
   onRequestHandled: () => void;
   /** Avisa a la app de la señal vigente para dibujar la estimación en el gráfico. */
@@ -49,6 +51,8 @@ const QUICK_PROMPTS: Array<{ label: string; make: (symbol: string, timeframe: st
   { label: '¿Comprar o vender?', make: (s, tf) => `¿Qué señala la regla de Pulso AI para ${s} en ${tf}: compra, venta o esperar?` },
   { label: 'Riesgo y volatilidad', make: (s) => `Analiza el riesgo y la volatilidad de ${s}` },
   { label: 'Noticias del activo', make: (s) => `Resume las noticias más recientes de ${s}` },
+  { label: 'Mejores oportunidades', make: () => '¿Cuáles son las mejores oportunidades para comprar ahora en todo el mercado?' },
+  { label: '¿Cómo va mi cartera?', make: () => '¿Cómo va mi portafolio? Revisa mis posiciones, el P/L y la concentración.' },
 ];
 
 const VALID_SOURCES: AiSource[] = ['local', 'byteplus', 'gemini', 'groq', 'openrouter'];
@@ -80,6 +84,7 @@ export default function PulsePanel({
   timeframe,
   loading,
   aiMode,
+  portfolio = null,
   request,
   onRequestHandled,
   onSignal,
@@ -105,6 +110,8 @@ export default function PulsePanel({
   contextRef.current = context;
   const signalRef = useRef<PulseSignal | null>(signal);
   signalRef.current = signal;
+  const portfolioRef = useRef<PortfolioContext | null>(portfolio);
+  portfolioRef.current = portfolio;
 
   const stopAnimation = useCallback(() => {
     if (animRef.current !== null) {
@@ -297,7 +304,13 @@ export default function PulsePanel({
         const response = await fetch('/api/pulse', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question, context: requestContext, history, symbol: ctx.symbol }),
+          body: JSON.stringify({
+            question,
+            context: requestContext,
+            history,
+            symbol: ctx.symbol,
+            portfolio: portfolioRef.current,
+          }),
         });
         const data = await response.json().catch(() => ({}));
         if (session !== sessionRef.current) return;
