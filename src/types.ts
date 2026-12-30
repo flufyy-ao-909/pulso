@@ -126,6 +126,28 @@ export interface NewsItem {
   publishedAt: string;
 }
 
+export interface SetupBacktest {
+  samples: number;
+  wins: number;
+  winRate: number;
+  avgReturnPct: number;
+  avgMaxGainPct: number;
+  horizon: number;
+}
+
+export interface TradePlan {
+  action: string;
+  moment: string;
+  entryLow: number;
+  entryHigh: number;
+  stop: number;
+  target1: number;
+  target2: number;
+  riskReward: number;
+  horizon: string;
+  invalidation: string;
+}
+
 export interface ScreenerRow {
   symbol: string;
   name: string;
@@ -147,6 +169,12 @@ export interface ScreenerRow {
   /** True cuando el activo cumple todos los filtros de compra fuerte. */
   greatBuy?: boolean;
   reasons?: string[];
+  /** Acierto estimado (5-95): score técnico + historial del patrón. */
+  confidence?: number;
+  /** Resultado histórico del patrón de compra en los últimos 2 años. */
+  backtest?: SetupBacktest | null;
+  /** Plan de entrada (qué hacer y en qué momento) cuando greatBuy es true. */
+  plan?: TradePlan | null;
 }
 
 export interface PortfolioPosition {
@@ -207,7 +235,10 @@ export interface BuyOpportunity {
   trend: string;
   signal: string;
   score: number;
+  confidence?: number;
   reasons: string[];
+  plan?: TradePlan | null;
+  backtest?: SetupBacktest | null;
   updatedAt: number;
 }
 
@@ -381,6 +412,15 @@ export interface Toast {
   kind: 'success' | 'info' | 'error' | 'alert';
   title: string;
   message?: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  kind: Toast['kind'];
+  title: string;
+  message?: string;
+  at: number;
+  read: boolean;
 }
 
 export interface ReplayState {

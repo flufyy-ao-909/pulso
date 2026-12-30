@@ -211,7 +211,7 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
                 : `${filtered.length} activos`}
           </span>
           {greatCount > 0 ? (
-            <span className="scr-great-chip" title="Estos activos cumplen todos los filtros de compra fuerte. Si los avisos están encendidos, recibirás una notificación.">
+            <span className="scr-great-chip" title="Estos activos cumplen todos los filtros de compra fuerte. El porcentaje es el acierto estimado (score técnico + historial del patrón). Si los avisos están encendidos, recibirás una notificación.">
               <Star size={12} /> {greatCount} para comprar
             </span>
           ) : null}
@@ -327,10 +327,20 @@ export default function ScreenerPanel({ onSelectSymbol, onAskPulse, activeSymbol
                       <td>
                         <span
                           className={cn('signal-pill', signalClass(row.signal), row.greatBuy && 'great')}
-                          title={row.greatBuy && row.reasons?.length ? row.reasons.join(' ') : undefined}
+                          title={
+                            row.greatBuy
+                              ? [
+                                  ...(row.reasons || []),
+                                  ...(row.plan ? [`${row.plan.action}: ${row.plan.moment}`] : []),
+                                  ...(row.backtest && row.backtest.samples >= 4
+                                    ? [`Historial: ${row.backtest.wins} de ${row.backtest.samples} aciertos (${row.backtest.winRate} %).`]
+                                    : []),
+                                ].join(' ')
+                              : undefined
+                          }
                         >
                           {row.greatBuy ? <Star size={11} /> : null}
-                          {row.signal}
+                          {row.greatBuy && row.confidence != null ? `Comprar · ${row.confidence} %` : row.signal}
                         </span>
                       </td>
                       <td className="num">

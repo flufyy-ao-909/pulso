@@ -51,7 +51,7 @@ const QUICK_PROMPTS: Array<{ label: string; make: (symbol: string, timeframe: st
   { label: '¿Comprar o vender?', make: (s, tf) => `¿Qué señala la regla de Pulso AI para ${s} en ${tf}: compra, venta o esperar?` },
   { label: 'Riesgo y volatilidad', make: (s) => `Analiza el riesgo y la volatilidad de ${s}` },
   { label: 'Noticias del activo', make: (s) => `Resume las noticias más recientes de ${s}` },
-  { label: 'Mejores oportunidades', make: () => '¿Cuáles son las mejores oportunidades para comprar ahora en todo el mercado?' },
+  { label: '¿Qué compro y cuándo?', make: () => '¿Qué compro y cuándo? Dime los mejores activos para comprar ahora, el momento de entrada, el stop y el acierto estimado.' },
   { label: '¿Cómo va mi cartera?', make: () => '¿Cómo va mi portafolio? Revisa mis posiciones, el P/L y la concentración.' },
 ];
 

@@ -7,6 +7,7 @@ import {
   type ChartSettings,
   type ChartType,
   type Drawing,
+  type NotificationItem,
   type PortfolioPosition,
   type PortfolioState,
   type PortfolioTrade,
@@ -21,6 +22,7 @@ export const STORAGE_KEYS = {
   portfolio: 'pulso.portfolio.v1',
   buyAlerts: 'pulso.buyAlerts.v1',
   buyNotified: 'pulso.buyNotified.v1',
+  notifications: 'pulso.notifications.v1',
 };
 
 export const PORTFOLIO_START_CASH = 100000;
@@ -315,6 +317,34 @@ export function loadBuyNotified(): Record<string, number> {
 
 export function saveBuyNotified(map: Record<string, number>): void {
   saveJSON(STORAGE_KEYS.buyNotified, map);
+}
+
+const NOTIFICATION_KINDS = new Set(['success', 'info', 'error', 'alert']);
+
+/** Historial de avisos guardado en este navegador (máximo 80, el más reciente primero). */
+export function loadNotifications(): NotificationItem[] {
+  const raw = loadJSON<unknown>(STORAGE_KEYS.notifications, []);
+  if (!Array.isArray(raw)) return [];
+  const out: NotificationItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const at = Number(row.at);
+    if (typeof row.title !== 'string' || !row.title.trim() || !Number.isFinite(at)) continue;
+    out.push({
+      id: typeof row.id === 'string' && row.id ? row.id : `notif-${at}-${out.length}`,
+      kind: NOTIFICATION_KINDS.has(String(row.kind)) ? (row.kind as NotificationItem['kind']) : 'info',
+      title: row.title.slice(0, 200),
+      ...(typeof row.message === 'string' && row.message ? { message: row.message.slice(0, 600) } : {}),
+      at,
+      read: Boolean(row.read),
+    });
+  }
+  return out.slice(0, 80);
+}
+
+export function saveNotifications(list: NotificationItem[]): void {
+  saveJSON(STORAGE_KEYS.notifications, list.slice(0, 80));
 }
 
 export function categoryForSymbol(symbol: string): Category {

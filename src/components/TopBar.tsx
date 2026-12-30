@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   BellOff,
+  BellRing,
   Briefcase,
   CandlestickChart,
+  Check,
   ChevronDown,
   Download,
   FileJson,
   Home,
+  Info,
   LayoutGrid,
   PanelRight,
   RotateCcw,
@@ -15,10 +19,11 @@ import {
   Search,
   Settings,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react';
-import { cn } from '../lib/format';
-import { AI_SOURCE_LABELS, type AiSource } from '../types';
+import { cn, formatRelativeTime } from '../lib/format';
+import { AI_SOURCE_LABELS, type AiSource, type NotificationItem } from '../types';
 
 interface TopBarProps {
   view: 'home' | 'terminal' | 'portfolio';
@@ -27,6 +32,9 @@ interface TopBarProps {
   onPortfolio: () => void;
   buyAlerts: boolean;
   onToggleBuyAlerts: () => void;
+  notifications: NotificationItem[];
+  onMarkNotificationsRead: () => void;
+  onClearNotifications: () => void;
   onOpenSearch: () => void;
   onOpenSettings: () => void;
   onOpenPulse: () => void;
@@ -46,6 +54,9 @@ export default function TopBar({
   onPortfolio,
   buyAlerts,
   onToggleBuyAlerts,
+  notifications,
+  onMarkNotificationsRead,
+  onClearNotifications,
   onOpenSearch,
   onOpenSettings,
   onOpenPulse,
@@ -58,10 +69,13 @@ export default function TopBar({
   aiMode,
 }: TopBarProps) {
   const [layoutOpen, setLayoutOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
   const layoutRef = useRef<HTMLDivElement>(null);
+  const notifRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
   const externalAi = Boolean(aiMode && aiMode !== 'local');
+  const unread = notifications.filter((item) => !item.read).length;
 
   useEffect(() => {
     if (!layoutOpen) return;
@@ -71,6 +85,16 @@ export default function TopBar({
     window.addEventListener('mousedown', onDown);
     return () => window.removeEventListener('mousedown', onDown);
   }, [layoutOpen]);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    onMarkNotificationsRead();
+    const onDown = (event: MouseEvent) => {
+      if (notifRef.current && !notifRef.current.contains(event.target as Node)) setNotifOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [notifOpen, onMarkNotificationsRead]);
 
   return (
     <header className="topbar">
@@ -130,19 +154,75 @@ export default function TopBar({
       </button>
 
       <div className="topbar-right">
-        <button
-          type="button"
-          className={cn('top-btn icon-only buy-alert-btn', buyAlerts && 'active')}
-          onClick={onToggleBuyAlerts}
-          title={
-            buyAlerts
-              ? 'Avisos de compra activados: te avisaré cuando un activo destaque para comprar'
-              : 'Avisos de compra desactivados'
-          }
-          aria-pressed={buyAlerts}
-        >
-          {buyAlerts ? <Bell size={16} /> : <BellOff size={16} />}
-        </button>
+        <div className="menu-anchor notif-anchor" ref={notifRef}>
+          <button
+            type="button"
+            className={cn('top-btn icon-only buy-alert-btn', buyAlerts && 'on', notifOpen && 'active')}
+            onClick={() => setNotifOpen((value) => !value)}
+            title="Historial de avisos"
+            aria-expanded={notifOpen}
+            aria-label={unread > 0 ? `Historial de avisos (${unread} sin leer)` : 'Historial de avisos'}
+          >
+            {buyAlerts ? <Bell size={16} /> : <BellOff size={16} />}
+            {unread > 0 ? <span className="notif-badge">{unread > 9 ? '9+' : unread}</span> : null}
+          </button>
+          {notifOpen ? (
+            <div className="dropdown-menu notif-menu">
+              <div className="notif-head">
+                <strong>Historial de avisos</strong>
+                <button
+                  type="button"
+                  className={cn('notif-toggle', buyAlerts && 'active')}
+                  onClick={onToggleBuyAlerts}
+                  aria-pressed={buyAlerts}
+                  title={
+                    buyAlerts
+                      ? 'Avisos de compra activados: pulsa para desactivarlos'
+                      : 'Avisos de compra desactivados: pulsa para activarlos'
+                  }
+                >
+                  {buyAlerts ? <Bell size={12} /> : <BellOff size={12} />}
+                  <span>{buyAlerts ? 'Avisos de compra: sí' : 'Avisos de compra: no'}</span>
+                </button>
+              </div>
+              <div className="notif-list">
+                {notifications.length ? (
+                  notifications.map((item) => (
+                    <div key={item.id} className={cn('notif-item', `notif-${item.kind}`)}>
+                      <span className="notif-icon">
+                        {item.kind === 'alert' ? (
+                          <BellRing size={14} />
+                        ) : item.kind === 'success' ? (
+                          <Check size={14} />
+                        ) : item.kind === 'error' ? (
+                          <AlertTriangle size={14} />
+                        ) : (
+                          <Info size={14} />
+                        )}
+                      </span>
+                      <div className="notif-body">
+                        <strong>{item.title}</strong>
+                        {item.message ? <span>{item.message}</span> : null}
+                        <time dateTime={new Date(item.at).toISOString()}>{formatRelativeTime(new Date(item.at).toISOString())}</time>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="notif-empty">
+                    <Bell size={18} />
+                    <span>Aún no hay avisos. Aquí verás las oportunidades de compra y los demás avisos de Pulso.</span>
+                  </div>
+                )}
+              </div>
+              {notifications.length ? (
+                <button type="button" className="notif-clear" onClick={onClearNotifications}>
+                  <Trash2 size={13} />
+                  <span>Vaciar historial</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
         <button type="button" className="pulse-pill" onClick={onOpenPulse} title="Abrir Pulse AI">
           <Sparkles size={15} />
           <span>Pulse AI</span>

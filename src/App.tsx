@@ -34,6 +34,7 @@ import type {
   ChartType,
   Drawing,
   MarketData,
+  NotificationItem,
   PortfolioContext,
   PortfolioState,
   PortfolioTrade,
@@ -53,12 +54,14 @@ import {
   defaultPortfolio,
   loadBuyAlertsEnabled,
   loadBuyNotified,
+  loadNotifications,
   loadStoredAlerts,
   loadStoredLayout,
   loadStoredPortfolio,
   normalizeLayout,
   saveBuyAlertsEnabled,
   saveBuyNotified,
+  saveNotifications,
   saveStoredAlerts,
   saveStoredLayout,
   saveStoredPortfolio,
@@ -168,6 +171,7 @@ export default function App() {
   const [view, setView] = useState<'home' | 'terminal' | 'portfolio'>('home');
   const [portfolio, setPortfolio] = useState<PortfolioState>(() => loadStoredPortfolio());
   const [buyAlertsEnabled, setBuyAlertsEnabled] = useState<boolean>(() => loadBuyAlertsEnabled());
+  const [notifications, setNotifications] = useState<NotificationItem[]>(() => loadNotifications());
 
   const [market, setMarket] = useState<MarketData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -204,11 +208,28 @@ export default function App() {
 
   const notify = useCallback((kind: Toast['kind'], title: string, message?: string) => {
     const id = uid('toast');
+    const at = Date.now();
     setToasts((prev) => [...prev.slice(-3), { id, kind, title, message }]);
+    /* Todo aviso queda también en el historial de la campana. */
+    setNotifications((prev) => [{ id: uid('notif'), kind, title, message, at, read: false }, ...prev].slice(0, 80));
     /* Los avisos de oportunidad duran 13 s; el resto, 8 s. */
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((toast) => toast.id !== id));
     }, kind === 'alert' ? 13000 : 8000);
+  }, []);
+
+  useEffect(() => {
+    saveNotifications(notifications);
+  }, [notifications]);
+
+  const markNotificationsRead = useCallback(() => {
+    setNotifications((prev) =>
+      prev.some((item) => !item.read) ? prev.map((item) => (item.read ? item : { ...item, read: true })) : prev,
+    );
+  }, []);
+
+  const clearNotifications = useCallback(() => {
+    setNotifications([]);
   }, []);
 
   /* ------------------------------------------------------------------ */
@@ -1120,9 +1141,16 @@ export default function App() {
         const top = fresh.slice(0, 3);
         const title =
           fresh.length === 1 ? `Oportunidad de compra: ${shortSymbol(top[0].symbol)}` : `${fresh.length} activos destacan para comprar`;
-        const message =
-          top.map((item) => `${shortSymbol(item.symbol)} (${item.score}/100 · RSI ${Number(item.rsi).toFixed(1)})`).join(' · ') +
-          (fresh.length > 3 ? ` y ${fresh.length - 3} más` : '');
+        const single = fresh.length === 1 ? top[0] : null;
+        const message = single
+          ? [
+              single.plan
+                ? `${single.plan.action}: ${formatPrice(single.plan.entryLow)}–${formatPrice(single.plan.entryHigh)} · stop ${formatPrice(single.plan.stop)}`
+                : `Score ${single.score}/100`,
+              `acierto est. ${single.confidence ?? '—'} %`,
+            ].join(' · ')
+          : top.map((item) => `${shortSymbol(item.symbol)} (${item.score}/100 · acierto ${item.confidence ?? '—'} %)`).join(' · ') +
+            (fresh.length > 3 ? ` y ${fresh.length - 3} más` : '');
         notify('alert', title, message);
         if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
           try {
@@ -1337,6 +1365,9 @@ export default function App() {
         onPortfolio={handleGoPortfolio}
         buyAlerts={buyAlertsEnabled}
         onToggleBuyAlerts={toggleBuyAlerts}
+        notifications={notifications}
+        onMarkNotificationsRead={markNotificationsRead}
+        onClearNotifications={clearNotifications}
         onOpenSearch={() => setSearchOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenPulse={() => {

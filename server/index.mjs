@@ -792,6 +792,110 @@ async function fetchSparkBatch(pairs) {
   return out;
 }
 
+/* ------------------------------------------------------------------ */
+/* Backtest del patrón de compra y plan de entrada                     */
+/* ------------------------------------------------------------------ */
+
+const SETUP_HORIZON = 10;
+
+function rsiSeries(closes, period = 14) {
+  const out = new Array(closes.length).fill(null);
+  if (closes.length < period + 1) return out;
+  let gains = 0;
+  let losses = 0;
+  for (let i = 1; i <= period; i += 1) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff >= 0) gains += diff;
+    else losses -= diff;
+  }
+  let avgGain = gains / period;
+  let avgLoss = losses / period;
+  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  for (let i = period + 1; i < closes.length; i += 1) {
+    const diff = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (period - 1) + Math.max(diff, 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + Math.max(-diff, 0)) / period;
+    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  }
+  return out;
+}
+
+/** ATR simplificado (media de cambios absolutos) alineado con el que usa el screener. */
+function atrSeries(closes, period = 14) {
+  const out = new Array(closes.length).fill(null);
+  let sum = 0;
+  for (let i = 1; i < closes.length; i += 1) {
+    sum += Math.abs(closes[i] - closes[i - 1]);
+    if (i > period) sum -= Math.abs(closes[i - period] - closes[i - period - 1]);
+    if (i >= period) out[i] = sum / period;
+  }
+  return out;
+}
+
+/**
+ * Mide el patrón de compra fuerte sobre el histórico del propio activo: días con
+ * tendencia alcista, RSI 50-66, cierre en verde, cerca de máximos de 60 días y sin
+ * alejarse más de 1,5 ATR de la EMA 20. Cuenta cuántos cerraron en positivo
+ * SETUP_HORIZON sesiones después.
+ */
+function backtestSetup(series, horizon = SETUP_HORIZON) {
+  const n = series.length;
+  if (n < 60 + horizon + 5) return null;
+  const ema20 = emaSeriesValues(series, 20);
+  const ema50 = emaSeriesValues(series, 50);
+  const rsi = rsiSeries(series, 14);
+  const atr = atrSeries(series, 14);
+  let samples = 0;
+  let wins = 0;
+  let sumReturn = 0;
+  let sumMax = 0;
+  for (let i = 60; i + horizon < n; i += 1) {
+    const e20 = ema20[i];
+    const e50 = ema50[i];
+    const r = rsi[i];
+    const a = atr[i];
+    if (e20 == null || e50 == null || r == null || !(a > 0)) continue;
+    const c = series[i];
+    if (!(c > e20 && e20 > e50)) continue;
+    if (r < 50 || r > 66) continue;
+    const change = series[i - 1] > 0 ? (c / series[i - 1] - 1) * 100 : 0;
+    if (!(change > 0 && change < 5)) continue;
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let j = i - 59; j <= i; j += 1) {
+      if (series[j] > hi) hi = series[j];
+      if (series[j] < lo) lo = series[j];
+    }
+    const pos = hi > lo ? (c - lo) / (hi - lo) : 0.5;
+    if (pos < 0.7) continue;
+    if ((c - e20) / a > 1.5) continue;
+    samples += 1;
+    const exit = series[i + horizon];
+    const ret = (exit / c - 1) * 100;
+    if (exit > c) wins += 1;
+    sumReturn += ret;
+    let peak = c;
+    for (let j = i + 1; j <= i + horizon; j += 1) if (series[j] > peak) peak = series[j];
+    sumMax += (peak / c - 1) * 100;
+  }
+  if (!samples) return null;
+  return {
+    samples,
+    wins,
+    winRate: Math.round((wins / samples) * 100),
+    avgReturnPct: Math.round((sumReturn / samples) * 100) / 100,
+    avgMaxGainPct: Math.round((sumMax / samples) * 100) / 100,
+    horizon,
+  };
+}
+
+/** Acierto estimado (5-95): score técnico ponderado con la tasa histórica del patrón. */
+function setupConfidence(score, backtest) {
+  const bt = backtest && backtest.samples >= 4 ? backtest : null;
+  const raw = bt ? score * 0.96 + bt.winRate * 0.04 : score * 0.93;
+  return Math.max(5, Math.min(95, Math.round(raw)));
+}
+
 /** Calcula una fila del screener a partir de cierres diarios. */
 function computeScreenerRow(input) {
   const series = (Array.isArray(input.closes) ? input.closes : []).filter((v) => Number.isFinite(v) && v > 0);
@@ -881,6 +985,35 @@ function computeScreenerRow(input) {
     if (relVol > 1.2) reasons.push(`Volumen ${relVol.toFixed(2)}x la media de 20 días.`);
   }
 
+  const backtest = backtestSetup(series);
+  const confidence = setupConfidence(score, backtest);
+  /* Plan de entrada: qué hacer y en qué momento, con stop y objetivos basados en el ATR. */
+  let plan = null;
+  if (greatBuy && ema20 != null && atr > 0) {
+    const round6 = (v) => Math.round(v * 1e6) / 1e6;
+    const buyNow = extension <= 0.9;
+    const entryLow = buyNow ? Math.max(price - atr * 0.25, 0) : Math.max(ema20 - atr * 0.4, price - atr * 1.4);
+    const entryHigh = buyNow ? price + atr * 0.05 : Math.max(entryLow, ema20 + atr * 0.4);
+    const entryMid = (entryLow + entryHigh) / 2;
+    const stop = Math.min(ema20 - atr * 0.6, price - atr * 1.3);
+    const target1 = price + atr * 2;
+    const target2 = price + atr * 3.5;
+    plan = {
+      action: buyNow ? 'Comprar ahora' : 'Comprar en retroceso',
+      moment: buyNow
+        ? `El precio está a ${nf(extension, 1)} ATR de la EMA 20 y en la zona alta de su rango de 60 días.`
+        : `El precio está a ${nf(extension, 1)} ATR de la EMA 20; espera una corrección hacia esa zona.`,
+      entryLow: round6(entryLow),
+      entryHigh: round6(Math.max(entryLow, entryHigh)),
+      stop: round6(stop),
+      target1: round6(target1),
+      target2: round6(target2),
+      riskReward: Math.round(((target1 - entryMid) / Math.max(entryMid - stop, 1e-9)) * 100) / 100,
+      horizon: `${SETUP_HORIZON} sesiones`,
+      invalidation: 'Cierre diario bajo el stop o RSI(14) por debajo de 50.',
+    };
+  }
+
   return {
     symbol: input.symbol,
     name: input.name,
@@ -895,6 +1028,9 @@ function computeScreenerRow(input) {
     score,
     greatBuy,
     reasons,
+    confidence,
+    backtest,
+    plan,
     relVol: Math.round(relVol * 100) / 100,
     atr: Math.round(atr * 1e6) / 1e6 || price * 0.02,
     high: hi,
@@ -1339,9 +1475,9 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
       `- **Niveles clave:** soportes y resistencias calculados con swings reales.\n` +
       `- **Escenarios:** zonas de entrada, invalidación y objetivos según el ATR.\n` +
       `- **Noticias:** titulares recientes del activo y su lectura.\n` +
-      `- **Mercado completo:** «¿Cuáles son las mejores oportunidades para comprar ahora?» escanea todo el mercado.\n` +
+      `- **Qué comprar y cuándo:** «¿Qué compro y cuándo?» escanea todo el mercado y te da el activo, el momento de entrada, el stop, los objetivos y el acierto estimado.\n` +
       `- **Tu portafolio:** «¿Cómo va mi cartera?» revisa tus posiciones virtuales, P/L y concentración.\n\n` +
-      `Prueba con «Hazme un análisis técnico» o «¿Qué nivel vigilo?».` +
+      `Prueba con «Hazme un análisis técnico» o «¿Qué compro y cuándo?».` +
       disclaimer
     );
   }
@@ -1412,7 +1548,7 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
     );
   }
 
-  if (has(['oportunidad', 'oportunidades', 'mejores compras', 'mejor activo', 'que compro', 'comprar ahora', 'donde invertir', 'screener', 'panorama', 'mercado'])) {
+  if (has(['oportunidad', 'oportunidades', 'mejores compras', 'mejor activo', 'que compro', 'que comprar', 'cuando compro', 'cuando comprar', 'cuando entrar', 'en que momento', 'mejor momento', 'comprar ahora', 'donde invertir', 'screener', 'panorama', 'mercado'])) {
     const m = c.market;
     if (!m) {
       return (
@@ -1432,12 +1568,29 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
     const buys = Array.isArray(m.mejores_compras) ? m.mejores_compras : [];
     const buysBlock = buys.length
       ? buys
-          .slice(0, 5)
-          .map(
-            (row, index) =>
-              `${index + 1}. **${row.name} (${row.symbol})** — ${priceText(row.precio)} (${pctText(row.var_pct)}) · score ${row.score}/100 · RSI ${nf(row.rsi, 1)}` +
-              (row.motivos && row.motivos[0] ? `\n   - ${row.motivos[0]}` : ''),
-          )
+          .slice(0, 4)
+          .map((row, index) => {
+            const lines = [
+              `${index + 1}. **${row.name} (${row.symbol})** — ${priceText(row.precio)} (${pctText(row.var_pct)}) · score ${row.score}/100 · **acierto estimado ${row.acierto ?? '—'} %**`,
+            ];
+            const plan = row.plan;
+            if (plan) {
+              lines.push(
+                `   - **Cuándo:** ${String(plan.action || '').toLowerCase()}. ${plan.moment} Zona de compra: ${priceText(plan.entryLow)} – ${priceText(plan.entryHigh)}.`,
+              );
+              lines.push(
+                `   - **Riesgo y objetivo:** stop ${priceText(plan.stop)} · objetivos ${priceText(plan.target1)} y ${priceText(plan.target2)} · R:B ${nf(plan.riskReward, 2)} · horizonte ${plan.horizon || '10 sesiones'}.`,
+              );
+            }
+            const bt = row.backtest;
+            if (bt && bt.samples >= 4) {
+              lines.push(
+                `   - **Historial del patrón:** acertó ${bt.wins} de ${bt.samples} veces (${bt.winRate} %); subida máxima media ${pctText(bt.avgMaxGainPct)} en ${bt.horizon || 10} sesiones.`,
+              );
+            }
+            if (row.motivos && row.motivos[0]) lines.push(`   - ${row.motivos[0]}`);
+            return lines.join('\n');
+          })
           .join('\n')
       : 'Ninguno cumple ahora todos los filtros de compra fuerte (tendencia alcista, RSI sano, precio cerca de la EMA 20 y sin sobrecompra).';
     const movers =
@@ -1447,13 +1600,13 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
       .map(([key, value]) => `${catLabel[key] || key}: ${value.suben} de ${value.activos} en verde (media ${pctText(value.var_media)})`)
       .join(' · ');
     return (
-      `### Oportunidades del mercado · Pulso AI\n\n` +
+      `### Qué comprar y cuándo · Pulso AI\n\n` +
       `Escaneé **${m.activos_analizados}** activos (acciones, ETF, cripto, índices, divisas y materias primas).\n\n` +
       `**Mejores compras ahora:**\n${buysBlock}\n\n` +
       `**Señales del screener:** ${m.compras_fuertes} compras fuertes · ${m.compras} compras · ${m.ventas} ventas · ${m.ventas_fuertes} ventas fuertes.\n\n` +
       `${movers}\n\n` +
       `**Por categoría:** ${catLine}.\n\n` +
-      `**Cómo usarlo:** una compra fuerte no es una orden. Entra por tramos, coloca el stop según el ATR y evita concentrar la cartera en un solo activo.` +
+      `**Cómo usarlo:** el acierto estimado combina el score técnico con el historial del patrón en el histórico disponible de cada activo; es una estimación, no una garantía. Compra en la zona indicada, respeta el stop y evita concentrar la cartera en un solo activo.` +
       disclaimer
     );
   }
@@ -1507,6 +1660,8 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
     }
     const isLong = bias === 'Alcista';
     const isShort = bias === 'Bajista';
+    const ema20Ref = Number(c.ema20);
+    const ext = Number.isFinite(ema20Ref) && ema20Ref > 0 && atr > 0 ? (price - ema20Ref) / atr : null;
     const entryLow = isLong ? Math.min(price, Math.max(s1, price - atr * 0.5)) : Math.min(price, price + atr * 0.25);
     const entryHigh = isLong ? Math.max(price, Math.min(r1, price - atr * 0.1)) : Math.max(price, s1);
     const stop = isLong ? Math.min(s1 - atr * 0.6, price - atr * 1.5) : Math.max(r1 + atr * 0.6, price + atr * 1.5);
@@ -1520,12 +1675,14 @@ function buildLocalPulse({ question = '', context = {}, news = [] }) {
     let planBody;
     if (isLong) {
       planBody =
+        `- **Cuándo comprar:** ${ext == null || ext <= 1 ? 'ahora, mientras el precio siga sobre la EMA 20.' : `espera un retroceso hacia la EMA 20 (${priceText(ema20Ref)}); ahora está a ${nf(ext, 1)} ATR por encima.`}\n` +
         `- **Zona de entrada a vigilar:** ${priceText(Math.min(entryLow, entryHigh))} – ${priceText(Math.max(entryLow, entryHigh))}. Mejor si el precio llega con volumen decreciente en el retroceso.\n` +
         `- **Invalidación (stop técnico):** bajo ${priceText(stop)}. Si lo pierde con cierre, el escenario alcista pierde sentido.\n` +
         `- **Objetivos:** ${priceText(target1)} (T1) y ${priceText(target2)} (T2). Ratio riesgo/beneficio aproximado hasta T2: ${nf(Math.abs(target2 - price) / Math.max(Math.abs(price - stop), 1e-9), 2)}.\n` +
         `- **Confirmación:** cierre sobre ${priceText(r1)} con volumen por encima de la media.`;
     } else if (isShort) {
       planBody =
+        `- **Cuándo entrar en corto:** ${ext == null || ext >= -1 ? 'ahora, mientras el precio siga bajo la EMA 20.' : `espera un rebote hacia la EMA 20 (${priceText(ema20Ref)}); ahora está a ${nf(Math.abs(ext), 1)} ATR por debajo.`}\n` +
         `- **Zona de entrada a vigilar:** ${priceText(Math.min(entryLow, entryHigh))} – ${priceText(Math.max(entryLow, entryHigh))}. Preferible en un rebote débil hacia la EMA 20.\n` +
         `- **Invalidación (stop técnico):** sobre ${priceText(stop)}. Un cierre por encima cancelaría la presión vendedora.\n` +
         `- **Objetivos:** ${priceText(target1)} (T1) y ${priceText(target2)} (T2). Ratio riesgo/beneficio aproximado hasta T2: ${nf(Math.abs(price - target2) / Math.max(Math.abs(stop - price), 1e-9), 2)}.\n` +
@@ -1659,8 +1816,9 @@ const CHAT_SYSTEM_PROMPT =
   'Si el contexto incluye "signal" (regla técnica de Pulso AI: COMPRAR, VENDER o ESPERAR, con confianza y plan), ' +
   'respétala: si tu lectura la contradice, explica por qué y limita la confianza al 60 %. ' +
   'Si preguntan por oportunidades, usa "market.mejores_compras" y explica por qué destacan; si está vacío, dilo. ' +
+  'Si preguntan qué comprar y en qué momento, usa "market.mejores_compras": di qué activo, el momento (plan.action y plan.moment), la zona de compra (plan.entryLow y plan.entryHigh), el stop, los objetivos y el campo "acierto" tal como viene en el contexto; no infles ni prometas el acierto. Si hay "backtest", cita el historial del patrón. ' +
   'Si preguntan por su cartera, usa "portfolio" y comenta concentración, ganadores y perdedores. ' +
-  'No prometas rentabilidad ni des consejos de inversión personalizados. Incluye una línea final de descargo. ' +
+  'No prometas rentabilidad ni des consejos de inversión personalizados. El acierto es una estimación basada en el score y el historial, no una garantía. Incluye una línea final de descargo. ' +
   'No inventes precios, noticias, indicadores ni activos.';
 
 function marketProfile(data) {
@@ -1868,7 +2026,7 @@ app.get('/api/opportunities', async (req, res) => {
     const data = await getScreener();
     const greatBuys = data.rows
       .filter((row) => row.greatBuy)
-      .sort((a, b) => b.score - a.score)
+      .sort((a, b) => (b.confidence ?? b.score) - (a.confidence ?? a.score) || b.score - a.score)
       .slice(0, 12)
       .map((row) => ({
         symbol: row.symbol,
@@ -1880,7 +2038,10 @@ app.get('/api/opportunities', async (req, res) => {
         trend: row.trend,
         signal: row.signal,
         score: row.score,
+        confidence: row.confidence,
         reasons: row.reasons,
+        plan: row.plan || null,
+        backtest: row.backtest || null,
         updatedAt: row.updatedAt,
       }));
     res.json({ greatBuys, total: data.total, updatedAt: data.updatedAt });
@@ -1916,7 +2077,7 @@ app.post('/api/pulse', async (req, res) => {
       richContext.portfolio = portfolio;
     }
     const wantsMarket =
-      /mercado|oportunidad|mejores compras|mejor activo|comprar ahora|que compro|donde invertir|screener|panorama|bolsa/.test(
+      /mercado|oportunidad|mejores compras|mejor activo|comprar ahora|que compro|que comprar|cuando compro|cuando comprar|cuando entrar|en que momento|mejor momento|donde invertir|screener|panorama|bolsa/.test(
         normalized,
       );
     if (wantsMarket) {
@@ -1933,6 +2094,9 @@ app.post('/api/pulse', async (req, res) => {
           tendencia: row.trend,
           senal: row.signal,
           score: row.score,
+          acierto: row.confidence,
+          plan: row.plan || null,
+          backtest: row.backtest || null,
           motivos: row.reasons || [],
         });
         const byCategory = {};
@@ -1946,7 +2110,7 @@ app.post('/api/pulse', async (req, res) => {
           activos_analizados: rows.length,
           mejores_compras: rows
             .filter((row) => row.greatBuy)
-            .sort((a, b) => b.score - a.score)
+            .sort((a, b) => (b.confidence ?? b.score) - (a.confidence ?? a.score) || b.score - a.score)
             .slice(0, 8)
             .map(slim),
           compras_fuertes: rows.filter((row) => row.signal === 'Compra fuerte').length,
