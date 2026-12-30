@@ -205,9 +205,10 @@ export default function App() {
   const notify = useCallback((kind: Toast['kind'], title: string, message?: string) => {
     const id = uid('toast');
     setToasts((prev) => [...prev.slice(-3), { id, kind, title, message }]);
+    /* Los avisos de oportunidad duran 13 s; el resto, 8 s. */
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((toast) => toast.id !== id));
-    }, 5200);
+    }, kind === 'alert' ? 13000 : 8000);
   }, []);
 
   /* ------------------------------------------------------------------ */
